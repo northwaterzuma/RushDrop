@@ -1,20 +1,20 @@
 class Rushdrop < Formula
   desc "Fast native Rust + egui download manager with video floating bar and AI-agent CLI/MCP"
   homepage "https://github.com/northwaterzuma/RushDrop"
-  version "0.7.6"
+  version "0.7.7"
   license "GPL-3.0-or-later"
 
   on_macos do
     on_arm do
-      url "https://github.com/northwaterzuma/RushDrop/releases/download/v0.7.6/rushdrop-macos-arm64-portable.tar.gz"
-      sha256 "0209c8fe676f23bfb6cb713d3fe23319cb08333d0750354cd1f22839d53fc26d"
+      url "https://github.com/northwaterzuma/RushDrop/releases/download/v0.7.7/rushdrop-macos-arm64-portable.tar.gz"
+      sha256 "ef0e7a960afef147d69e9d76c85a9e8c4d31f44582d2819cd7d970fdf2f9e7e8"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/northwaterzuma/RushDrop/releases/download/v0.7.6/rushdrop-linux-x86_64-portable.tar.gz"
-      sha256 "9f45f83412a3497de4e7a7665ad8a6797f3888c57b3a3376fa02dac6d4139978"
+      url "https://github.com/northwaterzuma/RushDrop/releases/download/v0.7.7/rushdrop-linux-x86_64-portable.tar.gz"
+      sha256 "c5e2ec2e608ed26499af103aa75497dea60b8fc42ea7310c3c4513bda85a4156"
     end
   end
 

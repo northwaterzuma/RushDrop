@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>RushDrop 捕获与下载面板</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; width: 380px; margin: 12px; background: #f4f6fa; color: #1a2230; font-size: 12.5px; }
+    h1 { font-size: 14px; margin: 0 0 8px; color: #1b6ac9; }
+    .card { background: #ffffff; border: 1px solid #d5dce6; border-radius: 4px; padding: 8px 10px; margin-bottom: 8px; }
+    .status-ok { color: #25855a; font-weight: 600; }
+    .status-err { color: #c53030; font-weight: 600; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin: 4px 0; }
+    .btn { background: #1b6ac9; color: #fff; border: none; border-radius: 3px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+    .btn:hover { background: #1556a4; }
+    .btn-secondary { background: #eaeff6; color: #1a2230; border: 1px solid #d5dce6; }
+    .btn-secondary:hover { background: #dce5f2; }
+    .cand-item { border-top: 1px solid #edf1f7; padding: 6px 0; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .cand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+    .badge { background: #dbeafe; color: #1b6ac9; border-radius: 3px; padding: 1px 5px; font-size: 11px; margin-right: 4px; }
+    code { font-size: 11px; background: #f4f6fa; padding: 2px 4px; border-radius: 3px; word-break: break-all; display: block; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <h1>RushDrop 浏览器桥接与媒体嗅探</h1>
+  <div class="card">
+    <div id="bridge-status">正在检测 Native Host (com.rushdrop.bridge)...</div>
+    <code id="install-cmd" style="display:none;"></code>
+    <div class="row" style="margin-top:6px;">
+      <label><input type="checkbox" id="toggle-intercept" checked /> 自动接管常见直链下载</label>
+      <button class="btn" id="btn-download-page">下载当前页视频</button>
+    </div>
+    <div class="row" style="margin-top:6px; border-top:1px solid #edf1f7; padding-top:6px;">
+      <span style="font-size:11px; color:#5c697a; max-width:210px;">YouTube / Facebook 遇人机验证或需登录时，点右侧一键同步登录态（不记录日志）</span>
+      <button class="btn btn-secondary" id="btn-sync-cookies">同步当前站点 Cookies</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <strong>当前页嗅探到的媒体资源</strong>
+      <button class="btn btn-secondary" id="btn-refresh">刷新</button>
+    </div>
+    <div id="candidate-list" style="margin-top:4px; color:#5c697a;">暂无待选流媒体资源</div>
+  </div>
+  <div id="action-msg" style="color:#5c697a; font-size:11.5px;"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

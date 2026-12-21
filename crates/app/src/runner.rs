@@ -1,0 +1,2368 @@
+//! Dual-engine background download worker pool:
+//! - Direct HTTP/HTTPS URLs route to the native multi-segment `mdm_engine::transfer` engine.
+//! - Video-site pages / HLS / DASH / MediaIntent tasks route to controlled `yt-dlp + Deno + FFmpeg`.
+//! Both engines share `SharedRateLimiter`, bounded concurrency, process-tree cancellation,
+//! and full redacted JSONL logging into `logs/site-dialogue/`.
+
+use crate::process_tree::{ChildWaitOutcome, ManagedChild};
+use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
+use mdm_engine::{
+    FtpTransferConfig, GrabberRequest, GrabberRunSummary, NetworkTestResult, PeriodicSyncOutcome,
+    PeriodicSyncRequest, SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult,
+    execute_ftp_download, execute_http_download, execute_periodic_sync, execute_site_grab,
+    extract_remote_zip_entry, fetch_remote_zip_preview, normalize_network_mode,
+    normalize_proxy_url_for_remote_dns, redact_proxy_url, test_network_connectivity,
+};
+use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
+use mdm_tools::{
+    ComponentLockManifest, ComponentVerificationCache, YtdlpCommandOptions,
+    build_ytdlp_command_with_options, build_ytdlp_probe_command, classify_ytdlp_stderr,
+    extract_weibo_visitor_target, parse_ffmpeg_progress_line, parse_ytdlp_progress_line,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use url::Url;
+
+const COMPONENT_LOCK_JSON: &str = include_str!("../../../COMPONENT_LOCK.json");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadEngineMode {
+    #[default]
+    Auto,
+    NativeHttp,
+    NativeFtp,
+    YtDlp,
+}
+
+/// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, `ftp`/`ftps` to `native_ftp`,
+/// and ordinary direct HTTP/HTTPS links to `native_http`.
+pub fn select_download_engine(
+    raw_url: &str,
+    media_intent: Option<&MediaIntent>,
+    mode: DownloadEngineMode,
+) -> &'static str {
+    match mode {
+        DownloadEngineMode::NativeHttp => return "native_http",
+        DownloadEngineMode::NativeFtp => return "native_ftp",
+        DownloadEngineMode::YtDlp => return "ytdlp",
+        DownloadEngineMode::Auto => {}
+    }
+    if media_intent.is_some() {
+        return "ytdlp";
+    }
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return "native_http";
+    };
+    if matches!(parsed.scheme(), "ftp" | "ftps") {
+        return "native_ftp";
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let query_lower = parsed.query().unwrap_or("").to_ascii_lowercase();
+    if path_lower.contains(".m3u8")
+        || path_lower.contains(".mpd")
+        || query_lower.contains(".m3u8")
+        || query_lower.contains(".mpd")
+    {
+        return "ytdlp";
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    const MEDIA_HOSTS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "bilibili.com",
+        "b23.tv",
+        "weibo.com",
+        "t.cn",
+        "twitter.com",
+        "x.com",
+        "facebook.com",
+        "fb.watch",
+        "instagram.com",
+        "reddit.com",
+        "redd.it",
+        "dailymotion.com",
+        "nicovideo.jp",
+        "threads.net",
+        "vimeo.com",
+        "twitch.tv",
+        "tiktok.com",
+        "douyin.com",
+    ];
+    if MEDIA_HOSTS
+        .iter()
+        .any(|mh| host == *mh || host.ends_with(&format!(".{}", mh)))
+    {
+        "ytdlp"
+    } else {
+        "native_http"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    pub task_id: String,
+    pub attempt_id: String,
+    pub page_url: String,
+    pub file_name_hint: String,
+    pub output_dir: Option<String>,
+    pub media_intent: Option<MediaIntent>,
+    pub engine_mode: DownloadEngineMode,
+    pub max_connections: u8,
+    pub network_mode: String,
+    pub proxy_url: Option<String>,
+    pub ytdlp_cookies_file: Option<String>,
+    pub ytdlp_cookies_from_browser: Option<String>,
+    pub referer: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    Log {
+        task_id: String,
+        message: String,
+    },
+    Progress {
+        task_id: String,
+        attempt_id: String,
+        bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    },
+    Completed {
+        task_id: String,
+        attempt_id: String,
+        final_path: Option<String>,
+    },
+    Cancelled {
+        task_id: String,
+        attempt_id: String,
+    },
+    Failed {
+        task_id: String,
+        attempt_id: String,
+        error: ErrorDetail,
+    },
+}
+
+struct ActiveTaskControl {
+    attempt_id: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct DispatcherState {
+    pending: VecDeque<(StartRequest, Arc<AtomicBool>)>,
+    running: HashMap<String, ActiveTaskControl>,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+struct WorkerEventSender {
+    tx: Sender<WorkerEvent>,
+    wake_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl WorkerEventSender {
+    fn send(&self, event: WorkerEvent) -> Result<(), mpsc::SendError<WorkerEvent>> {
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            let cb = self.wake_cb.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+        res
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaFormatOption {
+    pub label: String,
+    pub format_id: String,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub ext: String,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub filesize_bytes: Option<u64>,
+    pub has_audio: bool,
+    pub is_audio_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaProbeResult {
+    pub title: Option<String>,
+    pub duration_sec: Option<u64>,
+    pub cached: bool,
+    pub formats: Vec<MediaFormatOption>,
+}
+
+const FORMAT_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+pub struct WorkerHandle {
+    state: Arc<(Mutex<DispatcherState>, Condvar)>,
+    event_tx: WorkerEventSender,
+    rate_limiter: SharedRateLimiter,
+    rate_limit_bps: Arc<AtomicU64>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    component_cache: Arc<ComponentVerificationCache>,
+    format_probe_cache: Arc<Mutex<HashMap<String, (Instant, MediaProbeResult)>>>,
+}
+
+impl WorkerHandle {
+    pub fn start(&self, request: StartRequest) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard.pending.retain(|(r, _)| r.task_id != request.task_id);
+        guard
+            .pending
+            .push_back((request, Arc::new(AtomicBool::new(false))));
+        cvar.notify_one();
+    }
+
+    /// Cancels an active or queued task attempt.
+    /// Native HTTP tasks stop and flush checkpoints; yt-dlp tasks terminate their process tree within <= 500ms.
+    pub fn cancel(&self, task_id: &str) -> bool {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        if let Some(ctrl) = guard.running.get(task_id) {
+            ctrl.cancel_flag.store(true, Ordering::Release);
+            return true;
+        }
+        if let Some(pos) = guard.pending.iter().position(|(r, _)| r.task_id == task_id) {
+            let (req, flag) = guard.pending.remove(pos).unwrap();
+            flag.store(true, Ordering::Release);
+            let _ = self.event_tx.send(WorkerEvent::Cancelled {
+                task_id: req.task_id,
+                attempt_id: req.attempt_id,
+            });
+            return true;
+        }
+        false
+    }
+
+    pub fn set_global_rate_limit(&self, bytes_per_sec: u64) {
+        self.rate_limit_bps.store(bytes_per_sec, Ordering::Relaxed);
+        self.rate_limiter.set_rate(bytes_per_sec);
+    }
+
+    pub fn global_rate_limit(&self) -> u64 {
+        self.rate_limit_bps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.event_tx.wake_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn run_network_test_blocking(
+        &self,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        target_url: &str,
+        timeout_ms: u64,
+    ) -> NetworkTestResult {
+        self.tokio_rt
+            .block_on(test_network_connectivity(network_mode, proxy_url, target_url, timeout_ms))
+    }
+
+    pub fn spawn_network_test(
+        &self,
+        network_mode: String,
+        proxy_url: Option<String>,
+        target_url: String,
+        timeout_ms: u64,
+    ) -> Receiver<NetworkTestResult> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = test_network_connectivity(
+                &network_mode,
+                proxy_url.as_deref(),
+                &target_url,
+                timeout_ms,
+            )
+            .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn clear_format_probe_cache(&self) {
+        if let Ok(mut guard) = self.format_probe_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn probe_media_formats_blocking(
+        &self,
+        url: &str,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        cookies_file: Option<&str>,
+        cookies_from_browser: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<MediaProbeResult, String> {
+        let trimmed = url.trim();
+        let normalized_net = normalize_network_mode(network_mode);
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            trimmed,
+            normalized_net,
+            proxy_url.unwrap_or("").trim(),
+            cookies_file.unwrap_or("").trim(),
+            cookies_from_browser.unwrap_or("").trim(),
+            referer.unwrap_or("").trim()
+        );
+        if let Ok(mut guard) = self.format_probe_cache.lock() {
+            if let Some((ts, cached_res)) = guard.get(&cache_key)
+                && ts.elapsed() < FORMAT_PROBE_CACHE_TTL
+            {
+                let mut hit = cached_res.clone();
+                hit.cached = true;
+                return Ok(hit);
+            }
+            guard.retain(|_, (ts, _)| ts.elapsed() < FORMAT_PROBE_CACHE_TTL);
+        }
+
+        let res = probe_media_formats_with_locked_ytdlp(
+            trimmed,
+            &normalized_net,
+            proxy_url,
+            cookies_file,
+            cookies_from_browser,
+            referer,
+            &self.component_cache,
+        )?;
+        if let Ok(mut guard) = self.format_probe_cache.lock() {
+            guard.insert(cache_key, (Instant::now(), res.clone()));
+        }
+        Ok(res)
+    }
+
+    pub fn spawn_media_formats_probe(
+        &self,
+        url: String,
+        network_mode: String,
+        proxy_url: Option<String>,
+        cookies_file: Option<String>,
+        cookies_from_browser: Option<String>,
+        referer: Option<String>,
+    ) -> Receiver<Result<MediaProbeResult, String>> {
+        let (tx, rx) = mpsc::channel();
+        let handle = self.clone();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        thread::spawn(move || {
+            let res = handle.probe_media_formats_blocking(
+                &url,
+                &network_mode,
+                proxy_url.as_deref(),
+                cookies_file.as_deref(),
+                cookies_from_browser.as_deref(),
+                referer.as_deref(),
+            );
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_zip_preview_blocking(
+        &self,
+        url: &str,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<ZipPreviewResult, ErrorDetail> {
+        self.tokio_rt.block_on(fetch_remote_zip_preview(
+            url,
+            network_mode,
+            proxy_url,
+            timeout_ms,
+        ))
+    }
+
+    pub fn spawn_zip_preview(
+        &self,
+        url: String,
+        network_mode: String,
+        proxy_url: Option<String>,
+        timeout_ms: u64,
+    ) -> Receiver<Result<ZipPreviewResult, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res =
+                fetch_remote_zip_preview(&url, &network_mode, proxy_url.as_deref(), timeout_ms)
+                    .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_zip_extract_blocking(
+        &self,
+        url: &str,
+        entry_name: &str,
+        output_dir: &Path,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<ZipExtractResult, ErrorDetail> {
+        self.tokio_rt.block_on(extract_remote_zip_entry(
+            url,
+            entry_name,
+            output_dir,
+            network_mode,
+            proxy_url,
+            timeout_ms,
+        ))
+    }
+
+    pub fn spawn_zip_extract(
+        &self,
+        url: String,
+        entry_name: String,
+        output_dir: PathBuf,
+        network_mode: String,
+        proxy_url: Option<String>,
+        timeout_ms: u64,
+    ) -> Receiver<Result<ZipExtractResult, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = extract_remote_zip_entry(
+                &url,
+                &entry_name,
+                &output_dir,
+                &network_mode,
+                proxy_url.as_deref(),
+                timeout_ms,
+            )
+            .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_site_grab_blocking(
+        &self,
+        req: GrabberRequest,
+    ) -> Result<GrabberRunSummary, ErrorDetail> {
+        self.tokio_rt.block_on(execute_site_grab(req))
+    }
+
+    pub fn spawn_site_grab(
+        &self,
+        req: GrabberRequest,
+    ) -> Receiver<Result<GrabberRunSummary, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = execute_site_grab(req).await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_periodic_sync_blocking(
+        &self,
+        req: PeriodicSyncRequest,
+    ) -> Result<PeriodicSyncOutcome, ErrorDetail> {
+        self.tokio_rt.block_on(execute_periodic_sync(req))
+    }
+
+    pub fn spawn_periodic_sync(
+        &self,
+        req: PeriodicSyncRequest,
+    ) -> Receiver<Result<PeriodicSyncOutcome, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = execute_periodic_sync(req).await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+}
+
+pub fn spawn_worker() -> (WorkerHandle, Receiver<WorkerEvent>) {
+    let log_store = Arc::new(SiteLogStore::new(SiteLogConfig {
+        root_dir: std::env::temp_dir().join("rustcatch-default-logs"),
+        ..Default::default()
+    }));
+    spawn_worker_with_config(log_store, 3)
+}
+
+pub fn spawn_worker_with_config(
+    log_store: Arc<SiteLogStore>,
+    max_concurrent: usize,
+) -> (WorkerHandle, Receiver<WorkerEvent>) {
+    let concurrency = max_concurrent.clamp(1, 8);
+    let (raw_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+    let wake_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+    let event_tx = WorkerEventSender {
+        tx: raw_tx,
+        wake_cb,
+    };
+    let state = Arc::new((
+        Mutex::new(DispatcherState {
+            pending: VecDeque::new(),
+            running: HashMap::new(),
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let cache = Arc::new(ComponentVerificationCache::new());
+    let rate_limiter = SharedRateLimiter::new(0);
+    let rate_limit_bps = Arc::new(AtomicU64::new(0));
+    let tokio_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("create shared tokio runtime for worker pool"),
+    );
+
+    for _ in 0..concurrency {
+        let worker_state = Arc::clone(&state);
+        let worker_tx = event_tx.clone();
+        let worker_logs = Arc::clone(&log_store);
+        let worker_cache = Arc::clone(&cache);
+        let worker_limiter = rate_limiter.clone();
+        let worker_rt = Arc::clone(&tokio_rt);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            loop {
+                let (request, cancel_flag) = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.pending.is_empty() && !guard.shutdown {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    let (req, flag) = guard.pending.pop_front().unwrap();
+                    guard.running.insert(
+                        req.task_id.clone(),
+                        ActiveTaskControl {
+                            attempt_id: req.attempt_id.clone(),
+                            cancel_flag: Arc::clone(&flag),
+                        },
+                    );
+                    (req, flag)
+                };
+
+                handle_request(
+                    request.clone(),
+                    &worker_tx,
+                    &worker_logs,
+                    &worker_cache,
+                    &worker_limiter,
+                    &worker_rt,
+                    &cancel_flag,
+                );
+
+                let mut guard = lock.lock().unwrap();
+                if let Some(ctrl) = guard.running.get(&request.task_id) {
+                    if ctrl.attempt_id == request.attempt_id {
+                        guard.running.remove(&request.task_id);
+                    }
+                }
+            }
+        });
+    }
+
+    (
+        WorkerHandle {
+            state,
+            event_tx,
+            rate_limiter,
+            rate_limit_bps,
+            tokio_rt,
+            component_cache: cache,
+            format_probe_cache: Arc::new(Mutex::new(HashMap::new())),
+        },
+        event_rx,
+    )
+}
+
+fn log(event_tx: &WorkerEventSender, task_id: &str, message: impl Into<String>) {
+    let redacted = LogRedactor::redact_free_text(&message.into());
+    let _ = event_tx.send(WorkerEvent::Log {
+        task_id: task_id.to_string(),
+        message: redacted,
+    });
+}
+
+fn fail(event_tx: &WorkerEventSender, task_id: &str, attempt_id: &str, error: ErrorDetail) {
+    let _ = event_tx.send(WorkerEvent::Failed {
+        task_id: task_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        error,
+    });
+}
+
+fn load_manifest(root: &Path) -> Result<ComponentLockManifest, ErrorDetail> {
+    let runtime_path = root.join("COMPONENT_LOCK.json");
+    let json = match std::fs::read_to_string(&runtime_path) {
+        Ok(json) => json,
+        Err(_) => COMPONENT_LOCK_JSON.to_string(),
+    };
+    serde_json::from_str(&json).map_err(|err| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("COMPONENT_LOCK.json 解析失败: {}", err),
+        retryable: false,
+        retry_after_ms: None,
+    })
+}
+
+fn install_root() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn component_path(manifest: &ComponentLockManifest, root: &Path, id: &str) -> Option<PathBuf> {
+    manifest
+        .components
+        .iter()
+        .find(|component| component.id == id)
+        .and_then(|component| component.relative_executable.as_ref())
+        .map(|relative| root.join(relative))
+}
+
+pub fn format_expr(intent: Option<&MediaIntent>) -> String {
+    let Some(intent) = intent else {
+        return "bv*+ba/b".to_string();
+    };
+    let clean_ids: Vec<String> = intent
+        .selected_format_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+        })
+        .map(str::to_string)
+        .collect();
+    if !clean_ids.is_empty() {
+        return match intent.kind {
+            MediaKind::AudioOnly => clean_ids.join("+"),
+            MediaKind::VideoOnly => clean_ids.join("+"),
+            _ if clean_ids.len() == 1 => {
+                let fid = &clean_ids[0];
+                format!("{}+ba/{}", fid, fid)
+            }
+            _ => clean_ids.join("+"),
+        };
+    }
+    match intent.kind {
+        MediaKind::AudioOnly => "ba/b".to_string(),
+        MediaKind::VideoOnly => match intent.max_height {
+            Some(h) => format!("bv*[height<={h}]/b[height<={h}]"),
+            None => "bv*/b".to_string(),
+        },
+        MediaKind::SubtitlesOnly => "sub".to_string(),
+        _ => match intent.max_height {
+            Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
+            None => "bv*+ba/b".to_string(),
+        },
+    }
+}
+
+fn short_codec_name(raw: Option<&str>) -> String {
+    let c = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if c.starts_with("avc") || c.contains("h264") {
+        "h264".to_string()
+    } else if c.starts_with("av01") || c == "av1" {
+        "av1".to_string()
+    } else if c.starts_with("hev") || c.starts_with("hvc") || c.contains("265") {
+        "hevc".to_string()
+    } else if c.starts_with("vp9") {
+        "vp9".to_string()
+    } else if c.starts_with("mp4a") || c == "aac" {
+        "aac".to_string()
+    } else if c.starts_with("opus") {
+        "opus".to_string()
+    } else {
+        c
+    }
+}
+
+fn format_approx_size(bytes: Option<u64>) -> Option<String> {
+    let b = bytes?;
+    if b == 0 {
+        return None;
+    }
+    if b >= 1024 * 1024 * 1024 {
+        Some(format!("~{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+    } else {
+        Some(format!("~{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+    }
+}
+
+pub fn parse_ytdlp_formats_json(raw_json: &str) -> Result<MediaProbeResult, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 yt-dlp 格式 JSON 失败: {}", e))?;
+    let title = root
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let duration_sec = root
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)));
+
+    let arr = root
+        .get("formats")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "yt-dlp 未返回 formats 列表".to_string())?;
+
+    struct RawCandidate {
+        opt: MediaFormatOption,
+        score: u64,
+        high_fps: bool,
+    }
+
+    let mut video_tiers: HashMap<(u32, bool), RawCandidate> = HashMap::new();
+    let mut best_audio: Option<(RawCandidate, u64)> = None;
+
+    for item in arr {
+        let Some(fid) = item
+            .get("format_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ext = item
+            .get("ext")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mp4")
+            .trim()
+            .to_ascii_lowercase();
+        if ext == "mhtml" || ext == "jpg" || ext == "png" || ext == "webp" {
+            continue;
+        }
+        let vcodec = item
+            .get("vcodec")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string);
+        let acodec = item
+            .get("acodec")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string);
+        let has_video = vcodec
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+        let has_audio = acodec
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none"));
+        if !has_video && !has_audio {
+            continue;
+        }
+        let height = item
+            .get("height")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .map(|h| h as u32)
+            .filter(|&h| h >= 144);
+        let fps = item
+            .get("fps")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .map(|f| f as u32)
+            .filter(|&f| f > 0);
+        let tbr = item
+            .get("tbr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let abr = item
+            .get("abr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(tbr);
+        let explicit_size = item
+            .get("filesize")
+            .or_else(|| item.get("filesize_approx"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .filter(|&s| s > 0);
+        let filesize_bytes = explicit_size.or_else(|| {
+            if let Some(dur) = duration_sec
+                && dur > 0
+                && tbr > 1.0
+            {
+                Some(((tbr * 1000.0 / 8.0) * dur as f64) as u64)
+            } else {
+                None
+            }
+        });
+
+        if has_video && let Some(h) = height {
+            let high_fps = fps.unwrap_or(30) >= 50;
+            let codec_short = short_codec_name(vcodec.as_deref());
+            let mut rank = (tbr * 10.0) as u64;
+            if ext == "mp4" || ext == "webm" {
+                rank = rank.saturating_add(20_000);
+            }
+            if matches!(codec_short.as_str(), "h264" | "av1" | "vp9" | "hevc") {
+                rank = rank.saturating_add(10_000);
+            }
+            if codec_short == "h264" {
+                rank = rank.saturating_add(2_000);
+            }
+            if has_audio {
+                rank = rank.saturating_add(500);
+            }
+
+            let mut parts = vec![format!("{}p", h)];
+            if let Some(f) = fps {
+                parts.push(format!("{}fps", f));
+            }
+            if !codec_short.is_empty() && codec_short != "none" {
+                parts.push(codec_short);
+            } else {
+                parts.push(ext.clone());
+            }
+            if let Some(sz) = format_approx_size(filesize_bytes) {
+                parts.push(sz);
+            }
+            let cand = RawCandidate {
+                opt: MediaFormatOption {
+                    label: parts.join(" · "),
+                    format_id: fid.to_string(),
+                    height: Some(h),
+                    fps,
+                    ext: ext.clone(),
+                    vcodec,
+                    acodec,
+                    filesize_bytes,
+                    has_audio,
+                    is_audio_only: false,
+                },
+                score: rank,
+                high_fps,
+            };
+            video_tiers
+                .entry((h, high_fps))
+                .and_modify(|cur| {
+                    if cand.score > cur.score {
+                        *cur = RawCandidate {
+                            opt: cand.opt.clone(),
+                            score: cand.score,
+                            high_fps: cand.high_fps,
+                        };
+                    }
+                })
+                .or_insert(cand);
+        } else if !has_video && has_audio {
+            let codec_short = short_codec_name(acodec.as_deref());
+            let mut rank = (abr * 100.0) as u64;
+            if ext == "m4a" || ext == "webm" {
+                rank = rank.saturating_add(5_000);
+            }
+            let mut parts = vec!["仅音频".to_string()];
+            if !codec_short.is_empty() && codec_short != "none" {
+                parts.push(codec_short);
+            } else {
+                parts.push(ext.clone());
+            }
+            if let Some(sz) = format_approx_size(filesize_bytes) {
+                parts.push(sz);
+            }
+            let cand = RawCandidate {
+                opt: MediaFormatOption {
+                    label: parts.join(" · "),
+                    format_id: fid.to_string(),
+                    height: None,
+                    fps: None,
+                    ext,
+                    vcodec,
+                    acodec,
+                    filesize_bytes,
+                    has_audio: true,
+                    is_audio_only: true,
+                },
+                score: rank,
+                high_fps: false,
+            };
+            if best_audio
+                .as_ref()
+                .is_none_or(|(_, cur_rank)| rank > *cur_rank)
+            {
+                best_audio = Some((cand, rank));
+            }
+        }
+    }
+
+    let mut videos: Vec<RawCandidate> = video_tiers.into_values().collect();
+    videos.sort_by(|a, b| {
+        b.opt
+            .height
+            .unwrap_or(0)
+            .cmp(&a.opt.height.unwrap_or(0))
+            .then_with(|| b.high_fps.cmp(&a.high_fps))
+            .then_with(|| b.score.cmp(&a.score))
+    });
+    videos.truncate(10);
+
+    let mut formats: Vec<MediaFormatOption> = videos.into_iter().map(|c| c.opt).collect();
+    if let Some((audio, _)) = best_audio {
+        formats.push(audio.opt);
+    }
+
+    Ok(MediaProbeResult {
+        title,
+        duration_sec,
+        cached: false,
+        formats,
+    })
+}
+
+fn configure_ytdlp_child_env(
+    command: &mut Command,
+    normalized_net_mode: &str,
+    manual_proxy: Option<&str>,
+    clean_env: &[(String, String)],
+) {
+    command.env_clear();
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
+    if normalized_net_mode == "system" {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+    } else if normalized_net_mode == "manual" {
+        if let Some(proxy) = manual_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = proxy.to_ascii_lowercase();
+            let env_keys: &[&str] = if lower.starts_with("http://") || lower.starts_with("https://") {
+                &[
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ]
+            } else {
+                &["ALL_PROXY", "all_proxy"]
+            };
+            for key in env_keys {
+                command.env(key, proxy);
+            }
+        }
+    }
+    command.envs(clean_env.iter().cloned());
+}
+
+fn needs_chrome_tls_fallback(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "unexpected_eof_while_reading",
+        "eof occurred in violation of protocol",
+        "_ssl.c",
+        "http error 403",
+        "cloudflare",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn probe_media_formats_with_locked_ytdlp(
+    page_url: &str,
+    normalized_net_mode: &str,
+    proxy_url: Option<&str>,
+    cookies_file: Option<&str>,
+    cookies_from_browser: Option<&str>,
+    referer: Option<&str>,
+    cache: &ComponentVerificationCache,
+) -> Result<MediaProbeResult, String> {
+    let root = install_root();
+    let manifest = load_manifest(&root).map_err(|e| e.message)?;
+    let _set_id = manifest
+        .verify_ready_for_execution_cached(&root, cache)
+        .map_err(|e| format!("组件未就绪: {}", e.message))?;
+    let ytdlp_bin = component_path(&manifest, &root, "yt-dlp")
+        .ok_or_else(|| "COMPONENT_LOCK 缺少 yt-dlp 路径".to_string())?;
+    let deno_fallback = if cfg!(windows) {
+        "components/deno/deno.exe"
+    } else {
+        "components/deno/deno"
+    };
+    let deno_bin =
+        component_path(&manifest, &root, "deno").unwrap_or_else(|| root.join(deno_fallback));
+    let effective_manual_proxy = if normalized_net_mode == "manual" {
+        proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_proxy_url_for_remote_dns)
+    } else {
+        None
+    };
+    let ytdlp_proxy_arg = match normalized_net_mode {
+        "direct" => Some(""),
+        "manual" => Some(effective_manual_proxy.as_deref().unwrap_or("")),
+        _ => None,
+    };
+    let cookies_path = cookies_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let effective_cookies_file = cookies_path.as_deref().filter(|p| p.is_file());
+    let cookies_browser = cookies_from_browser
+        .and_then(mdm_tools::validate_cookies_browser);
+    let run_probe_once = |impersonate_chrome: bool| -> Result<(bool, Vec<String>, String), String> {
+        let spec = build_ytdlp_probe_command(
+            &ytdlp_bin,
+            &deno_bin,
+            YtdlpCommandOptions {
+                proxy_arg: ytdlp_proxy_arg,
+                cookies_file: effective_cookies_file,
+                cookies_from_browser: cookies_browser,
+                referer,
+                impersonate_chrome,
+                legacy_ssl: true,
+                ..Default::default()
+            },
+            page_url,
+        )
+        .map_err(|e| e.message)?;
+
+        let mut command = Command::new(&spec.executable);
+        apply_no_window(&mut command);
+        command.args(&spec.args);
+        configure_ytdlp_child_env(
+            &mut command,
+            normalized_net_mode,
+            effective_manual_proxy.as_deref(),
+            &spec.clean_env,
+        );
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = ManagedChild::spawn(&mut command)
+            .map_err(|e| format!("启动 yt-dlp 探测失败: {}", e))?;
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stderr = child.take_stderr().expect("stderr piped");
+
+        let stdout_thread = thread::spawn(move || {
+            let mut lines = Vec::new();
+            read_lossy_lines(stdout, |line| {
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            });
+            lines
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut lines = Vec::new();
+            read_lossy_lines(stderr, |line| {
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            });
+            lines.join("\n")
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        child.kill_tree();
+                        let _ = stdout_thread.join();
+                        let _ = stderr_thread.join();
+                        return Err("分辨率探测超时（已保留预设分辨率供选择）".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(e) => {
+                    child.kill_tree();
+                    return Err(format!("等待探测进程失败: {}", e));
+                }
+            }
+        };
+        let out_lines = stdout_thread.join().unwrap_or_default();
+        let err_text = stderr_thread.join().unwrap_or_default();
+        Ok((status.success(), out_lines, err_text))
+    };
+
+    let (mut ok, mut out_lines, mut err_text) = run_probe_once(false)?;
+    if !ok && needs_chrome_tls_fallback(&err_text) {
+        (ok, out_lines, err_text) = run_probe_once(true)?;
+    }
+    if !ok {
+        let (cat, _) = classify_ytdlp_stderr(&err_text);
+        if cat == mdm_tools::YtDlpErrorCategory::BotBlocked {
+            return Err("目标站点触发人机验证，请在扩展弹窗点击「同步当前站点 Cookies」后重试".to_string());
+        }
+        let short_err = err_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp 探测退出非零");
+        return Err(short_err.to_string());
+    }
+    let json_line = out_lines
+        .into_iter()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or_else(|| "yt-dlp 未输出有效的格式 JSON".to_string())?;
+    parse_ytdlp_formats_json(&json_line)
+}
+
+fn output_stem(file_name_hint: &str) -> &str {
+    file_name_hint
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(file_name_hint)
+}
+
+/// Empty output directory falls back to a `Downloads` sub-folder next to the executable.
+fn resolve_output_dir(requested: Option<&str>, root: &Path) -> PathBuf {
+    match requested.map(str::trim) {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => root.join("Downloads"),
+    }
+}
+
+fn output_template(request: &StartRequest, out_dir: &Path) -> String {
+    format!(
+        "{}.%(ext)s",
+        out_dir
+            .join(output_stem(&request.file_name_hint))
+            .to_string_lossy()
+    )
+}
+
+/// yt-dlp fragment files look like `<stem>.f399.mp4` or `<stem>.f251-7.webm`; merged output keeps `<stem>.<ext>`.
+fn is_fragment(name: &str, stem: &str) -> bool {
+    let prefix = format!("{}.f", stem);
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let id_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .count();
+    id_len > 0 && rest[id_len..].starts_with('.')
+}
+
+fn read_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+                    buf.pop();
+                }
+                on_line(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+}
+
+/// Splits stream output on both `\n` and `\r` so FFmpeg carriage-return progress updates arrive immediately.
+fn read_lossy_segments<R: Read, F: FnMut(String)>(mut reader: R, mut on_segment: F) {
+    let mut chunk = [0u8; 4096];
+    let mut acc = Vec::new();
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                if !acc.is_empty() {
+                    on_segment(String::from_utf8_lossy(&acc).into_owned());
+                    acc.clear();
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !acc.is_empty() {
+                            on_segment(String::from_utf8_lossy(&acc).into_owned());
+                            acc.clear();
+                        }
+                    } else {
+                        acc.push(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_no_window(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        _cmd.creation_flags(0x0800_0000);
+    }
+}
+
+fn probe_has_audio(ffprobe: &Path, file: &Path) -> bool {
+    let mut cmd = Command::new(ffprobe);
+    cmd.args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+        .arg(file);
+    apply_no_window(&mut cmd);
+    cmd.output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.trim() == "audio")
+        })
+        .unwrap_or(false)
+}
+
+/// Verifies the merged output, removes yt-dlp fragments kept by `--keep-video`,
+/// and returns `(summary_line, final_path)`.
+fn finalize_output(
+    out_dir: &Path,
+    file_name_hint: &str,
+    ffprobe: &Path,
+) -> Result<(String, PathBuf), String> {
+    let stem = output_stem(file_name_hint);
+    let entries = std::fs::read_dir(out_dir)
+        .map_err(|err| format!("读取输出目录失败: {}", err))?;
+    let mut candidates = Vec::new();
+    let mut fragments = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(stem) {
+            continue;
+        }
+        if is_fragment(&name, stem) {
+            fragments.push(entry.path());
+            continue;
+        }
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "mp4" | "webm" | "mkv" | "mov" | "m4a" | "mp3" | "flac" | "opus"
+        ) {
+            candidates.push(entry.path());
+        }
+    }
+    if candidates.is_empty() {
+        let exact = out_dir.join(stem);
+        if exact.is_file() && std::fs::metadata(&exact).is_ok_and(|m| m.len() > 0) {
+            candidates.push(exact);
+        }
+    }
+    let final_path = candidates
+        .into_iter()
+        .max_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+        .ok_or_else(|| format!("未在 {} 找到合并成品", out_dir.display()))?;
+    let has_audio = probe_has_audio(ffprobe, &final_path);
+    let mut removed = 0usize;
+    for fragment in fragments {
+        if std::fs::remove_file(&fragment).is_ok() {
+            removed += 1;
+        }
+    }
+    let summary = format!(
+        "下载完成: {} | 音轨: {} | 已清理 {} 个中间文件",
+        final_path.display(),
+        if has_audio { "有" } else { "无" },
+        removed
+    );
+    Ok((summary, final_path))
+}
+
+fn handle_native_http_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "http_native",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Native HTTP multi-segment transfer starting".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let mut cfg = TransferConfig::new(
+        request.task_id.clone(),
+        request.page_url.clone(),
+        out_dir.clone(),
+        request.file_name_hint.clone(),
+    );
+    cfg.max_connections = request.max_connections.clamp(1, 16);
+    cfg.network_mode = normalize_network_mode(&request.network_mode);
+    cfg.proxy_url = request.proxy_url.clone();
+    if let Some(r) = request
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.extra_headers
+            .insert("Referer".to_string(), r.to_string());
+    }
+
+    let net_note = match cfg.effective_proxy_url() {
+        Some(p) => format!("{} ({})", cfg.network_mode, redact_proxy_url(p)),
+        None => cfg.network_mode.clone(),
+    };
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启动原生 HTTP 多段引擎 (并发连接={}, 网络={})，保存目录: {}",
+            cfg.max_connections,
+            net_note,
+            out_dir.display()
+        ),
+    );
+
+    let prog_tx = event_tx.clone();
+    let prog_task_id = request.task_id.clone();
+    let prog_attempt_id = request.attempt_id.clone();
+    let dialogue_cb = Arc::clone(&dialogue);
+
+    let outcome = tokio_rt.block_on(execute_http_download(
+        cfg,
+        rate_limiter.clone(),
+        Arc::clone(cancel_flag),
+        move |p| {
+            let _ = prog_tx.send(WorkerEvent::Progress {
+                task_id: prog_task_id.clone(),
+                attempt_id: prog_attempt_id.clone(),
+                bytes: p.bytes_received,
+                total_bytes: p.total_bytes,
+                speed_bps: p.speed_bps,
+            });
+        },
+        move |rec| {
+            dialogue_cb.record(
+                &rec.event,
+                SiteDialogueDetails {
+                    method: rec.method,
+                    url: Some(rec.url),
+                    segment_id: rec.segment_id,
+                    status_code: rec.status_code,
+                    req_headers: rec.req_headers,
+                    resp_headers: rec.resp_headers,
+                    latency_ms: rec.latency_ms,
+                    bytes_transferred: rec.bytes_transferred,
+                    body_preview: None,
+                    error_code: rec.error_code,
+                    hint_for_ai: rec.hint_for_ai,
+                },
+            );
+        },
+    ));
+
+    match outcome {
+        Ok(res) => {
+            let final_str = res.final_path.to_string_lossy().to_string();
+            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let summary = format!(
+                "原生 HTTP 下载完成: {} | {} B | 多段={} | 断点续传={} B | SHA256={}...",
+                final_str,
+                res.bytes_received,
+                res.used_multi_segment,
+                res.resumed_from_bytes,
+                sha_prefix
+            );
+            log(event_tx, &request.task_id, summary.clone());
+            dialogue.finish("completed", None, Some(&summary));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 HTTP 任务已暂停并保存断点");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+        }
+    }
+}
+
+fn handle_native_ftp_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "ftp_native",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Native FTP/FTPS transfer starting".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let cfg = FtpTransferConfig::new(
+        request.task_id.clone(),
+        request.page_url.clone(),
+        out_dir.clone(),
+        request.file_name_hint.clone(),
+    );
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启动原生 FTP/FTPS 引擎 ({})，保存目录: {}",
+            mdm_ipc::redact_sensitive_url(&request.page_url),
+            out_dir.display()
+        ),
+    );
+
+    let prog_tx = event_tx.clone();
+    let prog_task_id = request.task_id.clone();
+    let prog_attempt_id = request.attempt_id.clone();
+    let dialogue_cb = Arc::clone(&dialogue);
+
+    let outcome = tokio_rt.block_on(execute_ftp_download(
+        cfg,
+        rate_limiter.clone(),
+        Arc::clone(cancel_flag),
+        move |p| {
+            let _ = prog_tx.send(WorkerEvent::Progress {
+                task_id: prog_task_id.clone(),
+                attempt_id: prog_attempt_id.clone(),
+                bytes: p.bytes_received,
+                total_bytes: p.total_bytes,
+                speed_bps: p.speed_bps,
+            });
+        },
+        move |rec| {
+            dialogue_cb.record(
+                &rec.event,
+                SiteDialogueDetails {
+                    method: rec.method,
+                    url: Some(rec.url),
+                    segment_id: rec.segment_id,
+                    status_code: rec.status_code,
+                    req_headers: rec.req_headers,
+                    resp_headers: rec.resp_headers,
+                    latency_ms: rec.latency_ms,
+                    bytes_transferred: rec.bytes_transferred,
+                    body_preview: None,
+                    error_code: rec.error_code,
+                    hint_for_ai: rec.hint_for_ai,
+                },
+            );
+        },
+    ));
+
+    match outcome {
+        Ok(res) => {
+            let final_str = res.final_path.to_string_lossy().to_string();
+            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let summary = format!(
+                "原生 FTP/FTPS 下载完成 ({:?}): {} | {} B | 断点续传={} B | SHA256={}...",
+                res.security,
+                final_str,
+                res.bytes_received,
+                res.resumed_from_bytes,
+                sha_prefix
+            );
+            log(event_tx, &request.task_id, summary.clone());
+            dialogue.finish("completed", None, Some(&summary));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 FTP/FTPS 任务已暂停并保存断点");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+        }
+    }
+}
+
+enum RunOnceOutcome {
+    Finished {
+        success: bool,
+        stderr: String,
+        stdout_lines: Vec<String>,
+    },
+    Cancelled,
+}
+
+fn handle_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    cache: &Arc<ComponentVerificationCache>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let engine = select_download_engine(
+        &request.page_url,
+        request.media_intent.as_ref(),
+        request.engine_mode,
+    );
+    if engine == "native_http" {
+        handle_native_http_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+    if engine == "native_ftp" {
+        handle_native_ftp_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "ytdlp",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Worker picked up task attempt".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "worker 已启动，attempt={}，准备校验媒体组件",
+            request.attempt_id
+        ),
+    );
+
+    let root = install_root();
+    let manifest = match load_manifest(&root) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            dialogue.finish("failed", Some("InternalError"), Some(&error.message));
+            log(event_tx, &request.task_id, error.message.clone());
+            fail(event_tx, &request.task_id, &request.attempt_id, error);
+            return;
+        }
+    };
+    let component_set_id = match manifest.verify_ready_for_execution_cached(&root, cache) {
+        Ok(set_id) => set_id,
+        Err(error) => {
+            let message = format!(
+                "组件闸门拒绝执行：{}。COMPONENT_LOCK 必须先解析并核验 yt-dlp/EJS/Deno/FFmpeg；当前包未内置已验证组件。",
+                error.message
+            );
+            dialogue.finish("failed", Some("ToolUnavailable"), Some(&message));
+            log(event_tx, &request.task_id, &message);
+            fail(
+                event_tx,
+                &request.task_id,
+                &request.attempt_id,
+                ErrorDetail {
+                    code: error.code,
+                    message,
+                    retryable: false,
+                    retry_after_ms: None,
+                },
+            );
+            return;
+        }
+    };
+    log(
+        event_tx,
+        &request.task_id,
+        format!("组件集 {} 校验通过，准备调用受控 yt-dlp", component_set_id),
+    );
+
+    let ytdlp_bin = match component_path(&manifest, &root, "yt-dlp") {
+        Some(path) => path,
+        None => {
+            let error = ErrorDetail {
+                code: ErrorCode::ToolUnavailable,
+                message: "COMPONENT_LOCK 缺少 yt-dlp 可执行路径".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("ToolUnavailable"), Some(&error.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, error);
+            return;
+        }
+    };
+    let deno_fallback = if cfg!(windows) {
+        "components/deno/deno.exe"
+    } else {
+        "components/deno/deno"
+    };
+    let ffmpeg_fallback = if cfg!(windows) {
+        "components/ffmpeg/ffmpeg.exe"
+    } else {
+        "components/ffmpeg/ffmpeg"
+    };
+    let ffprobe_fallback = if cfg!(windows) {
+        "components/ffmpeg/ffprobe.exe"
+    } else {
+        "components/ffmpeg/ffprobe"
+    };
+    let deno_bin = component_path(&manifest, &root, "deno")
+        .unwrap_or_else(|| root.join(deno_fallback));
+    let ffmpeg_bin = component_path(&manifest, &root, "ffmpeg")
+        .unwrap_or_else(|| root.join(ffmpeg_fallback));
+    let ffprobe_bin = component_path(&manifest, &root, "ffprobe")
+        .unwrap_or_else(|| root.join(ffprobe_fallback));
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    if let Err(error) = std::fs::create_dir_all(&out_dir) {
+        let detail = ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("创建下载目录失败 {}: {}", out_dir.display(), error),
+            retryable: false,
+            retry_after_ms: None,
+        };
+        dialogue.finish("failed", Some("InternalError"), Some(&detail.message));
+        log(event_tx, &request.task_id, detail.message.clone());
+        fail(event_tx, &request.task_id, &request.attempt_id, detail);
+        return;
+    }
+    log(
+        event_tx,
+        &request.task_id,
+        format!("下载目录: {}", out_dir.display()),
+    );
+
+    let normalized_net_mode = normalize_network_mode(&request.network_mode);
+    let effective_manual_proxy = if normalized_net_mode == "manual" {
+        request
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_proxy_url_for_remote_dns)
+    } else {
+        None
+    };
+    let ytdlp_proxy_arg = match normalized_net_mode.as_str() {
+        "direct" => Some(""),
+        "manual" => Some(effective_manual_proxy.as_deref().unwrap_or("")),
+        _ => None,
+    };
+    let net_mode_display = match effective_manual_proxy.as_deref() {
+        Some(p) => format!("manual ({})", redact_proxy_url(p)),
+        None => normalized_net_mode.clone(),
+    };
+    let cookies_path = request
+        .ytdlp_cookies_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref cpath) = cookies_path {
+        if !cpath.is_file() {
+            let detail = ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!("配置的 cookies.txt 文件不存在: {}", cpath.display()),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("InvalidRequest"), Some(&detail.message));
+            log(event_tx, &request.task_id, detail.message.clone());
+            fail(event_tx, &request.task_id, &request.attempt_id, detail);
+            return;
+        }
+    }
+
+    let cookies_browser = request
+        .ytdlp_cookies_from_browser
+        .as_deref()
+        .and_then(mdm_tools::validate_cookies_browser);
+    let cookies_display = if let Some(ref cpath) = cookies_path {
+        let fname = cpath
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "cookies.txt".to_string());
+        format!("已加载 ({})", fname)
+    } else if let Some(browser) = cookies_browser {
+        format!("浏览器 ({})", browser)
+    } else {
+        "未配置".to_string()
+    };
+
+    let run_once = |page_url: &str,
+                    impersonate_chrome: bool,
+                    fragment_concurrency: u8|
+     -> Result<RunOnceOutcome, ErrorDetail> {
+        let spec = build_ytdlp_command_with_options(
+            &ytdlp_bin,
+            ffmpeg_bin.parent().unwrap_or(&root),
+            &deno_bin,
+            YtdlpCommandOptions {
+                proxy_arg: ytdlp_proxy_arg,
+                cookies_file: cookies_path.as_deref(),
+                cookies_from_browser: cookies_browser,
+                referer: request.referer.as_deref(),
+                impersonate_chrome,
+                legacy_ssl: true,
+                http_chunk_size: Some("10M"),
+            },
+            &format_expr(request.media_intent.as_ref()),
+            &output_template(&request, &out_dir),
+            page_url,
+            fragment_concurrency,
+        )?;
+        log(
+            event_tx,
+            &request.task_id,
+            format!(
+                "执行命令: {}（argv 由受控构造器生成，不经 shell，网络模式={}，Cookies={}）",
+                spec.executable, net_mode_display, cookies_display
+            ),
+        );
+        dialogue.record(
+            "process_spawn",
+            SiteDialogueDetails {
+                url: Some(page_url.to_string()),
+                hint_for_ai: Some("Spawning controlled yt-dlp inside process tree guard".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let mut command = Command::new(&spec.executable);
+        apply_no_window(&mut command);
+        command.args(&spec.args);
+        configure_ytdlp_child_env(
+            &mut command,
+            &normalized_net_mode,
+            effective_manual_proxy.as_deref(),
+            &spec.clean_env,
+        );
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = ManagedChild::spawn(&mut command).map_err(|error| ErrorDetail {
+            code: ErrorCode::ToolUnavailable,
+            message: format!("yt-dlp 启动失败: {}", error),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stderr = child.take_stderr().expect("stderr piped");
+
+        let dialogue_err = Arc::clone(&dialogue);
+        let stderr_tx = event_tx.clone();
+        let stderr_task_id = request.task_id.clone();
+        let stderr_attempt_id = request.attempt_id.clone();
+        let stderr_thread = thread::spawn(move || {
+            let mut collected = Vec::new();
+            let mut last_prog_emit: Option<Instant> = None;
+            let mut last_diag_emit: Option<Instant> = None;
+            let mut first_ffmpeg_prog: Option<Instant> = None;
+            let mut live_hint_emitted = false;
+            read_lossy_segments(stderr, |seg| {
+                if let Some(ffp) = parse_ffmpeg_progress_line(&seg) {
+                    let now = Instant::now();
+                    let first_at = *first_ffmpeg_prog.get_or_insert(now);
+                    if last_prog_emit
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
+                    {
+                        let _ = stderr_tx.send(WorkerEvent::Progress {
+                            task_id: stderr_task_id.clone(),
+                            attempt_id: stderr_attempt_id.clone(),
+                            bytes: ffp.size_bytes,
+                            total_bytes: None,
+                            speed_bps: ffp.bitrate_bps,
+                        });
+                        last_prog_emit = Some(now);
+                    }
+                    if last_diag_emit
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
+                    {
+                        dialogue_err.record(
+                            "ffmpeg_progress",
+                            SiteDialogueDetails {
+                                bytes_transferred: Some(ffp.size_bytes),
+                                body_preview: Some(seg.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        last_diag_emit = Some(now);
+                    }
+                    let looks_realtime = ffp.speed_x.is_some_and(|s| (0.5..=1.5).contains(&s))
+                        || now.duration_since(first_at) >= Duration::from_secs(5);
+                    if !live_hint_emitted && ffp.size_bytes > 0 && looks_realtime {
+                        live_hint_emitted = true;
+                        log(
+                            &stderr_tx,
+                            &stderr_task_id,
+                            "提示: 当前由 ffmpeg 实时拉取 HLS 流（若为直播流/页面广告流将不会自动结束，可随时点击停止；如误抓广告请先播放正片 2 秒后在扩展列表选正片 playlist.m3u8）",
+                        );
+                    }
+                    return;
+                }
+                dialogue_err.record(
+                    "ytdlp_stderr",
+                    SiteDialogueDetails {
+                        body_preview: Some(seg.clone()),
+                        ..Default::default()
+                    },
+                );
+                collected.push(seg);
+            });
+            collected.join("\n")
+        });
+
+        let stdout_tx = event_tx.clone();
+        let stdout_task_id = request.task_id.clone();
+        let stdout_attempt_id = request.attempt_id.clone();
+        let dialogue_out = Arc::clone(&dialogue);
+        let stdout_thread = thread::spawn(move || {
+            let mut stdout_lines = Vec::new();
+            read_lossy_lines(stdout, |line| {
+                if let Some(prog) = parse_ytdlp_progress_line(&line) {
+                    let _ = stdout_tx.send(WorkerEvent::Progress {
+                        task_id: stdout_task_id.clone(),
+                        attempt_id: stdout_attempt_id.clone(),
+                        bytes: prog.downloaded_bytes,
+                        total_bytes: prog.total_bytes,
+                        speed_bps: prog.speed_bps,
+                    });
+                    return;
+                }
+                dialogue_out.record(
+                    "ytdlp_stdout",
+                    SiteDialogueDetails {
+                        body_preview: Some(line.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(&stdout_tx, &stdout_task_id, line.clone());
+                stdout_lines.push(line);
+            });
+            stdout_lines
+        });
+
+        let wait_res = child
+            .wait_with_cancel(cancel_flag)
+            .map_err(|error| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("等待 yt-dlp 失败: {}", error),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+
+        let stdout_lines = stdout_thread.join().unwrap_or_default();
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+
+        match wait_res {
+            ChildWaitOutcome::Cancelled => Ok(RunOnceOutcome::Cancelled),
+            ChildWaitOutcome::Exited(status) => {
+                if !stderr_text.trim().is_empty() {
+                    log(
+                        event_tx,
+                        &request.task_id,
+                        format!("yt-dlp stderr: {}", stderr_text),
+                    );
+                }
+                Ok(RunOnceOutcome::Finished {
+                    success: status.success(),
+                    stderr: stderr_text,
+                    stdout_lines,
+                })
+            }
+        }
+    };
+
+    let mut current_url = request.page_url.clone();
+    let (success, stderr_text) = match run_once(&current_url, false, 4) {
+        Ok(RunOnceOutcome::Cancelled) => {
+            dialogue.finish(
+                "cancelled",
+                Some("Cancelled"),
+                Some("Process tree killed cleanly"),
+            );
+            log(event_tx, &request.task_id, "任务已停止，子进程树已清理");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+            return;
+        }
+        Ok(RunOnceOutcome::Finished {
+            success: true,
+            stderr,
+            ..
+        }) => (true, stderr),
+        Ok(RunOnceOutcome::Finished {
+            success: false,
+            stderr,
+            stdout_lines,
+        }) => {
+            let recovered = stdout_lines
+                .iter()
+                .find_map(|line| extract_weibo_visitor_target(line));
+            if let Some(real_url) = recovered.filter(|url| url != &current_url) {
+                log(
+                    event_tx,
+                    &request.task_id,
+                    format!(
+                        "检测到微博访客校验跳转，已从重定向中还原真实地址并重试一次: {}",
+                        real_url
+                    ),
+                );
+                dialogue.record(
+                    "redirect",
+                    SiteDialogueDetails {
+                        url: Some(real_url.clone()),
+                        hint_for_ai: Some("Recovered real Weibo URL from visitor gate".to_string()),
+                        ..Default::default()
+                    },
+                );
+                current_url = real_url;
+                match run_once(&current_url, false, 4) {
+                    Ok(RunOnceOutcome::Cancelled) => {
+                        dialogue.finish(
+                            "cancelled",
+                            Some("Cancelled"),
+                            Some("Cancelled during redirect retry"),
+                        );
+                        let _ = event_tx.send(WorkerEvent::Cancelled {
+                            task_id: request.task_id,
+                            attempt_id: request.attempt_id,
+                        });
+                        return;
+                    }
+                    Ok(RunOnceOutcome::Finished {
+                        success: ok,
+                        stderr: err,
+                        ..
+                    }) => (ok, err),
+                    Err(error) => {
+                        dialogue.finish(
+                            "failed",
+                            Some(&format!("{:?}", error.code)),
+                            Some(&error.message),
+                        );
+                        fail(event_tx, &request.task_id, &request.attempt_id, error);
+                        return;
+                    }
+                }
+            } else if needs_chrome_tls_fallback(&stderr)
+                || needs_chrome_tls_fallback(&stdout_lines.join("\n"))
+            {
+                log(
+                    event_tx,
+                    &request.task_id,
+                    "检测到 TLS/SSL 连接异常中断或 TLS 指纹拦截，自动切换 Chrome TLS 引擎 (--impersonate chrome) 单并发重试...",
+                );
+                dialogue.record(
+                    "tls_fallback",
+                    SiteDialogueDetails {
+                        url: Some(current_url.clone()),
+                        hint_for_ai: Some(
+                            "Retrying once with --impersonate chrome and single fragment concurrency"
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                );
+                match run_once(&current_url, true, 1) {
+                    Ok(RunOnceOutcome::Cancelled) => {
+                        dialogue.finish(
+                            "cancelled",
+                            Some("Cancelled"),
+                            Some("Cancelled during Chrome TLS fallback retry"),
+                        );
+                        let _ = event_tx.send(WorkerEvent::Cancelled {
+                            task_id: request.task_id,
+                            attempt_id: request.attempt_id,
+                        });
+                        return;
+                    }
+                    Ok(RunOnceOutcome::Finished {
+                        success: ok,
+                        stderr: err,
+                        ..
+                    }) => (ok, err),
+                    Err(error) => {
+                        dialogue.finish(
+                            "failed",
+                            Some(&format!("{:?}", error.code)),
+                            Some(&error.message),
+                        );
+                        fail(event_tx, &request.task_id, &request.attempt_id, error);
+                        return;
+                    }
+                }
+            } else {
+                let (_, error) = classify_ytdlp_stderr(&stderr);
+                let error = if stderr.trim().is_empty() {
+                    ErrorDetail {
+                        code: ErrorCode::InternalError,
+                        message: "yt-dlp 失败且 stderr 为空".to_string(),
+                        retryable: false,
+                        retry_after_ms: None,
+                    }
+                } else {
+                    error
+                };
+                dialogue.finish(
+                    "failed",
+                    Some(&format!("{:?}", error.code)),
+                    Some(&error.message),
+                );
+                fail(event_tx, &request.task_id, &request.attempt_id, error);
+                return;
+            }
+        }
+        Err(error) => {
+            dialogue.finish(
+                "failed",
+                Some(&format!("{:?}", error.code)),
+                Some(&error.message),
+            );
+            fail(event_tx, &request.task_id, &request.attempt_id, error);
+            return;
+        }
+    };
+
+    if success {
+        let final_path = match finalize_output(&out_dir, &request.file_name_hint, &ffprobe_bin) {
+            Ok((summary, path)) => {
+                dialogue.record(
+                    "finalize",
+                    SiteDialogueDetails {
+                        hint_for_ai: Some(summary.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(event_tx, &request.task_id, summary);
+                Some(path.to_string_lossy().to_string())
+            }
+            Err(error) => {
+                dialogue.record(
+                    "finalize_warning",
+                    SiteDialogueDetails {
+                        hint_for_ai: Some(error.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(
+                    event_tx,
+                    &request.task_id,
+                    format!("成品校验提示: {}", error),
+                );
+                None
+            }
+        };
+        dialogue.finish("completed", None, Some("Download completed"));
+        let _ = event_tx.send(WorkerEvent::Completed {
+            task_id: request.task_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            final_path,
+        });
+    } else {
+        let (_, error) = classify_ytdlp_stderr(&stderr_text);
+        let error = if stderr_text.trim().is_empty() {
+            ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: "yt-dlp 失败且 stderr 为空".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            }
+        } else {
+            error
+        };
+        dialogue.finish(
+            "failed",
+            Some(&format!("{:?}", error.code)),
+            Some(&error.message),
+        );
+        fail(event_tx, &request.task_id, &request.attempt_id, error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_component_lock_reports_tool_unavailable() {
+        let (handle, events) = spawn_worker();
+        handle.start(StartRequest {
+            task_id: "task-test".to_string(),
+            attempt_id: "att-test".to_string(),
+            page_url: "https://youtu.be/SampleVid01".to_string(),
+            file_name_hint: "youtube_SampleVid01.mp4".to_string(),
+            output_dir: None,
+            media_intent: None,
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
+            ytdlp_cookies_file: None,
+            ytdlp_cookies_from_browser: None,
+            referer: None,
+        });
+
+        let mut failure = None;
+        for _ in 0..4 {
+            match events.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(WorkerEvent::Failed { error, .. }) => {
+                    failure = Some(error);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        let failure = failure.expect("worker must report a terminal failure");
+        assert_eq!(failure.code, ErrorCode::ToolUnavailable);
+        assert!(failure.message.contains("COMPONENT_LOCK"));
+    }
+
+    #[test]
+    fn empty_output_dir_falls_back_to_downloads_subfolder() {
+        let root = Path::new("C:/apps/rustcatch");
+        let resolved = resolve_output_dir(None, root);
+        assert_eq!(resolved, root.join("Downloads"));
+        assert_eq!(
+            resolve_output_dir(Some("  D:/videos  "), root),
+            PathBuf::from("D:/videos")
+        );
+        assert_eq!(
+            resolve_output_dir(Some("   "), root),
+            root.join("Downloads")
+        );
+
+        let request = StartRequest {
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            page_url: "https://youtu.be/x".into(),
+            file_name_hint: "youtube_x.mp4".into(),
+            output_dir: None,
+            media_intent: None,
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
+            ytdlp_cookies_file: None,
+            ytdlp_cookies_from_browser: None,
+            referer: None,
+        };
+        assert_eq!(
+            output_template(&request, &resolved),
+            format!("{}.%(ext)s", root.join("Downloads").join("youtube_x").to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn fragment_files_are_detected_but_merged_output_is_kept() {
+        assert!(is_fragment("youtube_x.f399.mp4", "youtube_x"));
+        assert!(is_fragment("youtube_x.f251.webm", "youtube_x"));
+        assert!(is_fragment("youtube_x.f251-7.webm", "youtube_x"));
+        assert!(is_fragment("youtube_x.f251-drc.webm", "youtube_x"));
+        assert!(!is_fragment("youtube_x.webm", "youtube_x"));
+        assert!(!is_fragment("youtube_x.mp4", "youtube_x"));
+        assert!(!is_fragment("other.f399.mp4", "youtube_x"));
+    }
+
+    #[test]
+    fn finalize_output_removes_fragments_and_reports_final_path() {
+        let root = std::env::temp_dir().join(format!(
+            "rustcatch-finalize-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let stem = "youtube_x";
+        std::fs::write(root.join(format!("{}.f399.mp4", stem)), b"video").unwrap();
+        std::fs::write(root.join(format!("{}.f251.webm", stem)), b"audio").unwrap();
+        std::fs::write(root.join(format!("{}.f251-7.webm", stem)), b"audio2").unwrap();
+        std::fs::write(root.join(format!("{}.webm", stem)), b"merged").unwrap();
+        std::fs::write(root.join("unrelated.txt"), b"keep").unwrap();
+
+        let (summary, final_path) = finalize_output(
+            &root,
+            "youtube_x.mp4",
+            Path::new("C:/nonexistent/ffprobe.exe"),
+        )
+        .expect("finalize must find merged output");
+        assert!(summary.contains("音轨: 无"), "summary={}", summary);
+        assert!(summary.contains("已清理 3 个中间文件"), "summary={}", summary);
+        assert_eq!(final_path, root.join("youtube_x.webm"));
+        assert!(!root.join(format!("{}.f399.mp4", stem)).exists());
+        assert!(!root.join(format!("{}.f251.webm", stem)).exists());
+        assert!(!root.join(format!("{}.f251-7.webm", stem)).exists());
+        assert!(root.join(format!("{}.webm", stem)).exists());
+        assert!(root.join("unrelated.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_download_engine_routes_overseas_video_sites_to_ytdlp() {
+        for url in [
+            "https://www.facebook.com/watch/?v=1234567890",
+            "https://fb.watch/abc123XYZ/",
+            "https://www.instagram.com/reel/C123456/",
+            "https://www.reddit.com/r/rust/comments/abc/video/",
+            "https://www.dailymotion.com/video/x8abcde",
+        ] {
+            assert_eq!(
+                select_download_engine(url, None, DownloadEngineMode::Auto),
+                "ytdlp",
+                "expected ytdlp for {}",
+                url
+            );
+        }
+    }
+}

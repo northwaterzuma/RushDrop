@@ -1,0 +1,658 @@
+// RushDrop IDM-Style Multi-Video Floating Bars + Quality Dropdown (UI-09):
+// Displays a floating download bar on every visible <video> (up to MAX_FLOATING_BARS)
+// including side-by-side multi-video grids, Shadow DOM, <bwp-video>, and Weibo poster wraps.
+(() => {
+  const BAR_CLASS = "rushdrop-idm-floating-bar";
+  const MENU_ID = "rushdrop-idm-quality-menu";
+  const MAX_FLOATING_BARS = 8;
+  const dismissedElements = new WeakSet();
+  const barRecords = new Map(); // Element -> { barEl, dlBtn, statusResetTimer, compact, rect }
+  const PRESET_OPTIONS = [
+    { label: "★ 最高画质 (自动最佳)", maxHeight: null, formatId: null, audioOnly: false },
+    { label: "4K 超清 (2160p 上限)", maxHeight: 2160, formatId: null, audioOnly: false },
+    { label: "2K 高清 (1440p 上限)", maxHeight: 1440, formatId: null, audioOnly: false },
+    { label: "1080p 全高清", maxHeight: 1080, formatId: null, audioOnly: false },
+    { label: "720p 高清", maxHeight: 720, formatId: null, audioOnly: false },
+    { label: "480p 标清", maxHeight: 480, formatId: null, audioOnly: false },
+    { label: "360p 流畅", maxHeight: 360, formatId: null, audioOnly: false },
+    { label: "仅音频 (最佳音质)", maxHeight: null, formatId: null, audioOnly: true }
+  ];
+
+  let lastPageUrl = location.href;
+  let menuEl = null;
+  let menuOpen = false;
+  let activeBarRecord = null;
+  let cachedFormatsUrl = null;
+  let cachedFormats = null;
+  let probeStatusText = "";
+  let probeSeq = 0;
+
+  const CANDIDATE_SELECTORS =
+    "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
+  const WEIBO_CONTAINER_SELECTORS =
+    '[class*="VideoBox"], [class*="FeedVideo"], [class*="video_box"], [class*="card-video"], [class*="media-video"], [class*="video-player"]';
+
+  function isWeiboHost() {
+    const h = (location.hostname || "").toLowerCase();
+    return h === "weibo.com" || h.endsWith(".weibo.com") || h === "video.weibo.com";
+  }
+
+  function defaultButtonLabel(compact) {
+    return compact ? "↓ RushDrop ▾" : "↓ 用 RushDrop 下载 ▾";
+  }
+
+  function triggerDownload(record, meta, qualityOpt) {
+    closeMenu();
+    const btn = record && record.dlBtn;
+    if (!btn) return;
+    if (record.statusResetTimer) {
+      clearTimeout(record.statusResetTimer);
+      record.statusResetTimer = null;
+    }
+    btn.textContent = record.compact ? "唤起中..." : "正在唤起 RushDrop...";
+    btn.title = "";
+    btn.style.background = "#1b6ac9";
+    chrome.runtime.sendMessage(
+      {
+        type: "rushdrop.download_video",
+        srcUrl: meta ? meta.srcUrl : null,
+        videoPageUrl: meta ? meta.videoPageUrl : null,
+        postPageUrl: meta ? meta.postPageUrl : null,
+        pageUrl: location.href,
+        title: document.title || "",
+        promptDialog: true,
+        maxHeight: qualityOpt ? qualityOpt.maxHeight : null,
+        formatId: qualityOpt ? qualityOpt.formatId : null,
+        audioOnly: Boolean(qualityOpt && qualityOpt.audioOnly),
+        qualityLabel: qualityOpt ? qualityOpt.label : null
+      },
+      (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          const reason =
+            (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+            (res && res.error) ||
+            "请先在 RushDrop 注册扩展 ID";
+          if (res && res.userHint) {
+            btn.textContent = res.userHint;
+            btn.title = reason;
+            btn.style.background = "#b7791f";
+          } else if (
+            /native messaging host|disconnected|unreachable|forbidden|not found|exited/i.test(
+              reason
+            )
+          ) {
+            btn.textContent = record.compact ? "未注册插件" : "请先在 RushDrop 注册插件";
+            btn.title = reason;
+            btn.style.background = "#c53030";
+          } else {
+            btn.textContent = `失败: ${String(reason).slice(0, record.compact ? 10 : 22)}`;
+            btn.title = reason;
+            btn.style.background = "#c53030";
+          }
+        } else if (res.prompted) {
+          btn.textContent = record.compact ? "已弹出 ✓" : "已弹出下载框 ✓";
+          btn.style.background = "#1e7e34";
+        } else {
+          btn.textContent = record.compact ? "已加入队列 ✓" : "已加入下载队列 ✓";
+          btn.style.background = "#1e7e34";
+        }
+        record.statusResetTimer = setTimeout(() => {
+          btn.textContent = defaultButtonLabel(record.compact);
+          btn.style.background = "#1b6ac9";
+        }, 2400);
+      }
+    );
+  }
+
+  function ensureMenu() {
+    if (menuEl && document.documentElement && document.documentElement.contains(menuEl)) {
+      return menuEl;
+    }
+    menuEl = document.createElement("div");
+    menuEl.id = MENU_ID;
+    Object.assign(menuEl.style, {
+      position: "fixed",
+      zIndex: "2147483647",
+      display: "none",
+      flexDirection: "column",
+      minWidth: "240px",
+      maxWidth: "320px",
+      maxHeight: "340px",
+      overflowY: "auto",
+      padding: "4px",
+      background: "#ffffff",
+      border: "1px solid #0f4c96",
+      borderRadius: "6px",
+      boxShadow: "0 6px 22px rgba(0, 0, 0, 0.28)",
+      fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
+      fontSize: "12px",
+      color: "#1a202c",
+      pointerEvents: "auto"
+    });
+    (document.documentElement || document.body).appendChild(menuEl);
+    return menuEl;
+  }
+
+  function closeMenu() {
+    menuOpen = false;
+    activeBarRecord = null;
+    if (menuEl) {
+      menuEl.style.display = "none";
+    }
+  }
+
+  function renderMenuItems(record, meta) {
+    const menu = ensureMenu();
+    while (menu.firstChild) {
+      menu.removeChild(menu.firstChild);
+    }
+
+    const header = document.createElement("div");
+    header.textContent = probeStatusText || "选择下载分辨率";
+    Object.assign(header.style, {
+      padding: "5px 8px",
+      fontSize: "11px",
+      color: "#4a5568",
+      borderBottom: "1px solid #e2e8f0",
+      marginBottom: "3px"
+    });
+    menu.appendChild(header);
+
+    const bestItem = createMenuButton(PRESET_OPTIONS[0], () =>
+      triggerDownload(record, meta, PRESET_OPTIONS[0])
+    );
+    menu.appendChild(bestItem);
+
+    const sep = document.createElement("div");
+    Object.assign(sep.style, { height: "1px", background: "#edf2f7", margin: "3px 0" });
+    menu.appendChild(sep);
+
+    const targetPage = meta.videoPageUrl || meta.srcUrl || location.href;
+    const list =
+      cachedFormatsUrl === targetPage &&
+      Array.isArray(cachedFormats) &&
+      cachedFormats.length > 0
+        ? cachedFormats.map((f) => ({
+            label: f.label,
+            maxHeight: f.height || null,
+            formatId: f.format_id || null,
+            audioOnly: Boolean(f.is_audio_only)
+          }))
+        : PRESET_OPTIONS.slice(1);
+
+    for (const opt of list) {
+      menu.appendChild(createMenuButton(opt, () => triggerDownload(record, meta, opt)));
+    }
+  }
+
+  function createMenuButton(opt, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = opt.label;
+    Object.assign(btn.style, {
+      display: "block",
+      width: "100%",
+      textAlign: "left",
+      padding: "6px 9px",
+      background: "transparent",
+      color: "#1a202c",
+      border: "none",
+      borderRadius: "4px",
+      fontSize: "12px",
+      fontWeight: opt.maxHeight === null && !opt.audioOnly ? "600" : "500",
+      cursor: "pointer",
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+      textOverflow: "ellipsis"
+    });
+    btn.addEventListener("mouseenter", () => {
+      btn.style.background = "#ebf4ff";
+      btn.style.color = "#0f4c96";
+    });
+    btn.addEventListener("mouseleave", () => {
+      btn.style.background = "transparent";
+      btn.style.color = "#1a202c";
+    });
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick();
+    });
+    return btn;
+  }
+
+  function positionMenu() {
+    if (!activeBarRecord || !activeBarRecord.barEl || !menuEl || !menuOpen) return;
+    if (!document.documentElement || !document.documentElement.contains(activeBarRecord.barEl)) {
+      closeMenu();
+      return;
+    }
+    const barRect = activeBarRecord.barEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const menuW = Math.min(300, Math.max(240, menuEl.offsetWidth || 250));
+    const left = Math.max(8, Math.min(barRect.left, vw - menuW - 8));
+    const spaceBelow = vh - barRect.bottom - 12;
+    if (spaceBelow >= 200 || spaceBelow >= barRect.top) {
+      menuEl.style.top = `${Math.round(barRect.bottom + 4)}px`;
+    } else {
+      const estH = Math.min(320, menuEl.offsetHeight || 260);
+      menuEl.style.top = `${Math.max(8, Math.round(barRect.top - estH - 4))}px`;
+    }
+    menuEl.style.left = `${Math.round(left)}px`;
+  }
+
+  function openMenuWithProbe(record, meta) {
+    const targetPage = meta.videoPageUrl || meta.srcUrl || location.href;
+    activeBarRecord = record;
+    menuOpen = true;
+    const hasFreshFormats =
+      cachedFormatsUrl === targetPage && Array.isArray(cachedFormats) && cachedFormats.length > 0;
+    probeStatusText = hasFreshFormats
+      ? `已获取 ${cachedFormats.length} 档真实清晰度（点击即可下载）`
+      : "正在探测可用分辨率（下方预设可直接点选）...";
+
+    const menu = ensureMenu();
+    renderMenuItems(record, meta);
+    menu.style.display = "flex";
+    positionMenu();
+
+    if (hasFreshFormats) return;
+    const mySeq = ++probeSeq;
+    chrome.runtime.sendMessage(
+      {
+        type: "rushdrop.probe_formats",
+        pageUrl: location.href,
+        videoPageUrl: meta.videoPageUrl || null,
+        srcUrl: meta.srcUrl && !meta.srcUrl.startsWith("blob:") ? meta.srcUrl : null
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          if (mySeq === probeSeq && menuOpen && activeBarRecord === record) {
+            probeStatusText = "预设分辨率（未连接或站点受限）";
+            renderMenuItems(record, meta);
+            positionMenu();
+          }
+          return;
+        }
+        if (mySeq !== probeSeq) return;
+        if (res && res.ok && Array.isArray(res.formats) && res.formats.length > 0) {
+          cachedFormatsUrl = targetPage;
+          cachedFormats = res.formats;
+          probeStatusText = `已获取 ${res.formats.length} 档真实清晰度`;
+        } else {
+          probeStatusText = res && res.error
+            ? `预设分辨率（探测提示: ${String(res.error).slice(0, 28)}）`
+            : "选择预设分辨率";
+        }
+        if (menuOpen && activeBarRecord === record) {
+          renderMenuItems(record, meta);
+          positionMenu();
+        }
+      }
+    );
+  }
+
+  function removeBarRecord(targetEl) {
+    const rec = barRecords.get(targetEl);
+    if (!rec) return;
+    if (activeBarRecord === rec) {
+      closeMenu();
+    }
+    if (rec.statusResetTimer) {
+      clearTimeout(rec.statusResetTimer);
+      rec.statusResetTimer = null;
+    }
+    if (rec.barEl && rec.barEl.parentNode) {
+      rec.barEl.parentNode.removeChild(rec.barEl);
+    }
+    barRecords.delete(targetEl);
+  }
+
+  function clearAllBars() {
+    for (const el of Array.from(barRecords.keys())) {
+      removeBarRecord(el);
+    }
+    closeMenu();
+  }
+
+  function getOrCreateBarRecord(targetEl, compact) {
+    let rec = barRecords.get(targetEl);
+    if (rec && rec.barEl && document.documentElement && document.documentElement.contains(rec.barEl)) {
+      if (rec.compact !== compact) {
+        rec.compact = compact;
+        rec.dlBtn.textContent = defaultButtonLabel(compact);
+        rec.dlBtn.style.padding = compact ? "3px 7px" : "4px 9px";
+        rec.dlBtn.style.fontSize = compact ? "11px" : "12px";
+      }
+      return rec;
+    }
+    const barEl = document.createElement("div");
+    barEl.className = BAR_CLASS;
+    Object.assign(barEl.style, {
+      position: "fixed",
+      zIndex: "2147483647",
+      display: "none",
+      alignItems: "center",
+      gap: "2px",
+      padding: "2px",
+      background: "rgba(255, 255, 255, 0.96)",
+      border: "1px solid #0f4c96",
+      borderRadius: "4px",
+      boxShadow: "0 2px 10px rgba(0, 0, 0, 0.28)",
+      fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
+      pointerEvents: "auto",
+      userSelect: "none"
+    });
+
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.textContent = defaultButtonLabel(compact);
+    Object.assign(dlBtn.style, {
+      padding: compact ? "3px 7px" : "4px 9px",
+      background: "#1b6ac9",
+      color: "#ffffff",
+      border: "none",
+      borderRadius: "3px",
+      fontSize: compact ? "11px" : "12px",
+      fontWeight: "600",
+      lineHeight: "16px",
+      cursor: "pointer",
+      whiteSpace: "nowrap"
+    });
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = "隐藏此视频的浮动条";
+    Object.assign(closeBtn.style, {
+      padding: "2px 5px",
+      background: "transparent",
+      color: "#4a5568",
+      border: "none",
+      borderRadius: "3px",
+      fontSize: "13px",
+      fontWeight: "700",
+      lineHeight: "16px",
+      cursor: "pointer"
+    });
+
+    rec = { barEl, dlBtn, statusResetTimer: null, compact, rect: null };
+
+    closeBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissedElements.add(targetEl);
+      removeBarRecord(targetEl);
+    });
+
+    dlBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (menuOpen && activeBarRecord === rec) {
+        closeMenu();
+        return;
+      }
+      const meta = extractVideoMetadata(targetEl);
+      openMenuWithProbe(rec, meta);
+    });
+
+    barEl.appendChild(dlBtn);
+    barEl.appendChild(closeBtn);
+    (document.documentElement || document.body).appendChild(barEl);
+    barRecords.set(targetEl, rec);
+    return rec;
+  }
+
+  function collectCandidateElements(root, depth, out, seen) {
+    if (!root || depth > 6) return;
+    if (!seen) seen = new Set();
+    if (root.querySelectorAll) {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+      const direct = root.querySelectorAll(CANDIDATE_SELECTORS);
+      for (const el of direct) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      if (isWeiboHost()) {
+        const wbDirect = root.querySelectorAll(WEIBO_CONTAINER_SELECTORS);
+        for (const el of wbDirect) {
+          if (seen.has(el)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > vw * 0.95 && r.height > vh * 0.92) continue;
+          if (
+            el.querySelector &&
+            !el.querySelector('video, img, canvas, svg, [class*="play"]')
+          ) {
+            continue;
+          }
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      const all = root.querySelectorAll("*");
+      for (const el of all) {
+        if (el.shadowRoot) {
+          collectCandidateElements(el.shadowRoot, depth + 1, out, seen);
+        }
+      }
+    }
+  }
+
+  function isElementHidden(el) {
+    const cs = window.getComputedStyle(el);
+    return cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0;
+  }
+
+  function isKnownVideoLink(href) {
+    if (!href) return false;
+    return (
+      href.includes("/tv/show/") ||
+      href.includes("video.weibo.com") ||
+      href.includes("/video/BV") ||
+      href.includes("/watch?v=") ||
+      href.includes("/watch/?v=") ||
+      href.includes("/shorts/") ||
+      href.includes("/videos/") ||
+      /\/reel\/[^/]+/i.test(href) ||
+      href.includes("/share/v/") ||
+      href.includes("/share/r/") ||
+      href.includes("/posts/") ||
+      href.includes("story_fbid=") ||
+      href.includes("fb.watch/") ||
+      /\/status\/\d+/i.test(href) ||
+      /instagram\.com\/(?:p|reel|tv)\//i.test(href)
+    );
+  }
+
+  function extractVideoMetadata(targetEl) {
+    let srcUrl = null;
+    let videoPageUrl = null;
+    let postPageUrl = null;
+    if (targetEl) {
+      const videoEl =
+        targetEl.tagName === "VIDEO"
+          ? targetEl
+          : (targetEl.querySelector && targetEl.querySelector("video")) || null;
+      if (videoEl) {
+        const sourceEl = videoEl.querySelector && videoEl.querySelector("source[src]");
+        srcUrl = videoEl.currentSrc || videoEl.src || (sourceEl && sourceEl.src) || null;
+      }
+      const card =
+        targetEl.closest(
+          'article, [role="article"], [data-pagelet*="FeedUnit"], [aria-posinset], [data-ad-rendering-role], [class*="Feed_body"], [class*="wbpro-feed"], [class*="Feed"], [class*="card"]'
+        ) || targetEl.parentElement;
+      if (card && card.querySelectorAll) {
+        const anchors = card.querySelectorAll("a[href]");
+        for (const a of anchors) {
+          const href = a.href || "";
+          if (isKnownVideoLink(href)) {
+            videoPageUrl = href;
+            break;
+          }
+          if (
+            !postPageUrl &&
+            /^https?:\/\/(?:www\.)?weibo\.com\/(?:\d+\/[A-Za-z0-9]{6,}|detail\/\d+)/i.test(href)
+          ) {
+            postPageUrl = href;
+          }
+        }
+      }
+    }
+    return { srcUrl, videoPageUrl, postPageUrl };
+  }
+
+  function isValidCandidateRect(v, vw, vh) {
+    if (!v || !v.getBoundingClientRect) return null;
+    const rect = v.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 90) return null;
+    if (rect.bottom <= 20 || rect.right <= 20 || rect.top >= vh - 20 || rect.left >= vw - 20) {
+      return null;
+    }
+    if (
+      isWeiboHost() &&
+      v.tagName !== "VIDEO" &&
+      v.tagName !== "BWP-VIDEO" &&
+      rect.width > vw * 0.95 &&
+      rect.height > vh * 0.92
+    ) {
+      return null;
+    }
+    if (isElementHidden(v)) return null;
+    return rect;
+  }
+
+  function resolvePreferredMediaElement(el, vw, vh) {
+    if (!el) return null;
+    if (el.tagName !== "VIDEO" && el.querySelector) {
+      const innerVideo = el.querySelector("video");
+      if (innerVideo && isValidCandidateRect(innerVideo, vw, vh)) {
+        return innerVideo;
+      }
+    }
+    return el;
+  }
+
+  function rectsOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+
+  function findVisibleVideos() {
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const rawCandidates = [];
+    collectCandidateElements(document, 0, rawCandidates);
+
+    const unique = new Set();
+    for (const raw of rawCandidates) {
+      if (!isValidCandidateRect(raw, vw, vh)) continue;
+      const preferred = resolvePreferredMediaElement(raw, vw, vh);
+      if (!preferred || dismissedElements.has(preferred)) continue;
+      if (!isValidCandidateRect(preferred, vw, vh)) continue;
+      unique.add(preferred);
+    }
+
+    const deduped = Array.from(unique).filter((el) => {
+      for (const other of unique) {
+        if (other !== el && el.contains && el.contains(other)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    deduped.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const rowDiff = Math.round(ra.top / 40) - Math.round(rb.top / 40);
+      if (rowDiff !== 0) return rowDiff;
+      return ra.left - rb.left;
+    });
+
+    return deduped.slice(0, MAX_FLOATING_BARS);
+  }
+
+  function updateFloatingBars() {
+    if (location.href !== lastPageUrl) {
+      lastPageUrl = location.href;
+      cachedFormatsUrl = null;
+      cachedFormats = null;
+      clearAllBars();
+    }
+    if (!document.documentElement) return;
+    if (document.fullscreenElement) {
+      clearAllBars();
+      return;
+    }
+
+    const videos = findVisibleVideos();
+    const activeSet = new Set();
+    const placedRects = [];
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+
+    for (const video of videos) {
+      const rect = video.getBoundingClientRect();
+      const compact = rect.width < 320;
+      const barWidth = compact ? 136 : 188;
+      const barHeight = 28;
+      const minTop = isWeiboHost() && rect.top < 64 && rect.bottom > 116 ? 64 : 8;
+      const top = Math.max(minTop, Math.min(rect.top + 8, vh - 40));
+      const left = Math.max(8, Math.min(rect.right - barWidth - 8, vw - barWidth - 8));
+      const candidateBox = { left, top, right: left + barWidth, bottom: top + barHeight };
+      if (placedRects.some((r) => rectsOverlap(r, candidateBox))) {
+        continue;
+      }
+      placedRects.push(candidateBox);
+      activeSet.add(video);
+
+      const rec = getOrCreateBarRecord(video, compact);
+      rec.barEl.style.top = `${Math.round(top)}px`;
+      rec.barEl.style.left = `${Math.round(left)}px`;
+      rec.barEl.style.display = "inline-flex";
+      rec.rect = candidateBox;
+    }
+
+    for (const el of Array.from(barRecords.keys())) {
+      if (!activeSet.has(el) || !document.documentElement.contains(el)) {
+        removeBarRecord(el);
+      }
+    }
+
+    if (menuOpen) {
+      positionMenu();
+    }
+  }
+
+  document.addEventListener("play", updateFloatingBars, true);
+  document.addEventListener(
+    "click",
+    (ev) => {
+      if (!menuOpen) return;
+      if (menuEl && menuEl.contains(ev.target)) return;
+      if (activeBarRecord && activeBarRecord.barEl && activeBarRecord.barEl.contains(ev.target)) {
+        return;
+      }
+      closeMenu();
+    },
+    true
+  );
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && menuOpen) {
+      closeMenu();
+    }
+  });
+
+  updateFloatingBars();
+  const obs = new MutationObserver(updateFloatingBars);
+  if (document.documentElement) {
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  window.addEventListener("scroll", updateFloatingBars, { passive: true });
+  window.addEventListener("resize", updateFloatingBars, { passive: true });
+  document.addEventListener("fullscreenchange", updateFloatingBars);
+  setInterval(updateFloatingBars, 600);
+})();

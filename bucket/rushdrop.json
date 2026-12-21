@@ -1,0 +1,45 @@
+{
+  "version": "0.7.6",
+  "description": "Fast native Rust + egui cross-platform download manager (No Electron) with IDM-style UI, video floating bar, remote ZIP Range preview, and AI-agent CLI/MCP.",
+  "homepage": "https://github.com/northwaterzuma/RushDrop",
+  "license": "GPL-3.0-or-later",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/northwaterzuma/RushDrop/releases/download/v0.7.6/rushdrop-win64-portable.zip",
+      "hash": "4831fa38bbb08d806e7e302ab8f21ee093b4e7cd2df5bdb4625b9d01089027b3"
+    }
+  },
+  "bin": [
+    "rushdrop.exe",
+    "rushdrop-cli.exe",
+    "rushdrop-mcp.exe",
+    "rushdrop-nmhost.exe"
+  ],
+  "shortcuts": [
+    [
+      "rushdrop.exe",
+      "RushDrop"
+    ]
+  ],
+  "persist": [
+    "data",
+    "logs",
+    "Downloads"
+  ],
+  "notes": [
+    "Launch rushdrop.exe once to register the Chrome/Edge Native Host (com.rushdrop.bridge) and sync extension files into %LOCALAPPDATA%\\RushDrop\\extension.",
+    "Load that stable folder in chrome://extensions or edge://extensions (Developer mode) once; future upgrades only need a quick extension refresh."
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/northwaterzuma/RushDrop/releases/download/v$version/rushdrop-win64-portable.zip",
+        "hash": {
+          "url": "https://github.com/northwaterzuma/RushDrop/releases/download/v$version/SHA256SUMS.txt",
+          "regex": "$sha256\\s+$basename"
+        }
+      }
+    }
+  }
+}

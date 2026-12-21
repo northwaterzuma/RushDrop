@@ -1,0 +1,739 @@
+name: RushDrop Release & Component Lock Resolver
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-windows-release:
+    name: Build Windows x64 Portable & Extension Bundle
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Release Workspace
+        run: |
+          cargo build --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Resolve and Verify Media Components (Pinned Versions + LGPL Shared FFmpeg + SHA-256)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $dist = Join-Path $workspace 'dist'
+          $components = Join-Path $dist 'components'
+          New-Item -ItemType Directory -Force -Path (Join-Path $components 'yt-dlp') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $components 'deno') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $components 'ffmpeg') | Out-Null
+          $headers = @{ 'User-Agent' = 'rushdrop-release' }
+          if ($env:GITHUB_TOKEN) {
+            $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+          }
+
+          function Assert-FileSha256($filePath, $expectedHash, $label) {
+            $actual = (Get-FileHash -Algorithm SHA256 $filePath).Hash.ToLowerInvariant()
+            $exp = $expectedHash.ToLowerInvariant()
+            if ($actual -ne $exp) {
+              throw "$label SHA-256 mismatch: expected $exp got $actual"
+            }
+            return $actual
+          }
+
+          # 1. yt-dlp (pinned 2026.12.12 + mandatory SHA2-256SUMS verification)
+          $ytdlpTag = '2026.12.12'
+          $ytdlpRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/$ytdlpTag"
+          $ytdlpAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'yt-dlp.exe' } | Select-Object -First 1
+          $ytdlpSumsAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
+          if (-not $ytdlpAsset -or -not $ytdlpSumsAsset) {
+            throw "yt-dlp.exe or SHA2-256SUMS missing in pinned release $ytdlpTag"
+          }
+          $ytdlpPath = Join-Path $components 'yt-dlp/yt-dlp.exe'
+          Invoke-WebRequest -Headers $headers -Uri $ytdlpAsset.browser_download_url -OutFile $ytdlpPath
+          $ytdlpSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ytdlpSumsAsset.browser_download_url).Content)
+          $ytdlpSumLine = $ytdlpSumsText -split "`n" | Where-Object { $_ -match '(?i)^\s*([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$' } | Select-Object -First 1
+          if (-not $ytdlpSumLine) {
+            throw "No SHA-256 entry for yt-dlp.exe in SHA2-256SUMS"
+          }
+          $ytdlpExpected = ($ytdlpSumLine.Trim() -split '\s+')[0]
+          $ytdlpSha = Assert-FileSha256 $ytdlpPath $ytdlpExpected "yt-dlp.exe ($ytdlpTag)"
+
+          # 2. Deno (pinned v2.9.9 + mandatory .sha256sum zip verification)
+          $denoTag = 'v2.9.9'
+          $denoRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/denoland/deno/releases/tags/$denoTag"
+          $denoAssetName = 'deno-x86_64-pc-windows-msvc.zip'
+          $denoAsset = $denoRelease.assets | Where-Object { $_.name -eq $denoAssetName } | Select-Object -First 1
+          $denoSumAsset = $denoRelease.assets | Where-Object { $_.name -eq "$denoAssetName.sha256sum" } | Select-Object -First 1
+          if (-not $denoAsset -or -not $denoSumAsset) {
+            throw "deno archive or sha256sum missing in pinned release $denoTag"
+          }
+          $denoZip = Join-Path $dist 'deno.zip'
+          Invoke-WebRequest -Headers $headers -Uri $denoAsset.browser_download_url -OutFile $denoZip
+          $denoSumText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $denoSumAsset.browser_download_url).Content)
+          if ($denoSumText -notmatch '(?i)([0-9a-f]{64})') {
+            throw "Unable to parse deno sha256sum content: $denoSumText"
+          }
+          $null = Assert-FileSha256 $denoZip $Matches[1] "$denoAssetName ($denoTag)"
+          $denoTmp = Join-Path $dist 'deno-unpack'
+          Expand-Archive -Path $denoZip -DestinationPath $denoTmp -Force
+          $denoExe = Get-ChildItem -Path $denoTmp -Recurse -Filter 'deno.exe' | Select-Object -First 1
+          if (-not $denoExe) { throw 'deno.exe not found in official zip' }
+          $denoPath = Join-Path $components 'deno/deno.exe'
+          Copy-Item $denoExe.FullName $denoPath -Force
+          $denoSha = (Get-FileHash -Algorithm SHA256 $denoPath).Hash.ToLowerInvariant()
+
+          # 3. FFmpeg / ffprobe (win64-lgpl-shared + mandatory checksums.sha256)
+          # Shared DLL build avoids duplicating ~164 MB static libs across ffmpeg.exe and ffprobe.exe
+          # and drops unused GPL encoders while keeping 100% lossless `-c copy` remuxing.
+          $ffmpegVersion = 'n9.1'
+          $ffmpegRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest'
+          $ffmpegAsset = $ffmpegRelease.assets | Where-Object { $_.name -match '^ffmpeg-(n\d+\.\d+)-latest-win64-lgpl-shared-\d+\.\d+\.zip$' } | Sort-Object name -Descending | Select-Object -First 1
+          if ($ffmpegAsset -and $ffmpegAsset.name -match '^ffmpeg-(n\d+\.\d+)-') {
+            $ffmpegVersion = $Matches[1]
+          }
+          $ffmpegSumAsset = $ffmpegRelease.assets | Where-Object { $_.name -eq 'checksums.sha256' } | Select-Object -First 1
+          if (-not $ffmpegAsset -or -not $ffmpegSumAsset) {
+            throw 'ffmpeg win64-lgpl-shared archive or checksums.sha256 missing in BtbN latest release'
+          }
+          $ffmpegZip = Join-Path $dist 'ffmpeg.zip'
+          Invoke-WebRequest -Headers $headers -Uri $ffmpegAsset.browser_download_url -OutFile $ffmpegZip
+          $ffmpegSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ffmpegSumAsset.browser_download_url).Content)
+          $escapedZipName = [regex]::Escape($ffmpegAsset.name)
+          $ffmpegSumLine = $ffmpegSumsText -split "`n" | Where-Object { $_ -match "(?i)^\s*([0-9a-f]{64})\s+\*?(?:\./)?$escapedZipName\s*$" } | Select-Object -First 1
+          if (-not $ffmpegSumLine) {
+            throw "No SHA-256 entry for $($ffmpegAsset.name) in checksums.sha256"
+          }
+          $ffmpegExpectedZipSha = ($ffmpegSumLine.Trim() -split '\s+')[0]
+          $null = Assert-FileSha256 $ffmpegZip $ffmpegExpectedZipSha $ffmpegAsset.name
+          $ffmpegTmp = Join-Path $dist 'ffmpeg-unpack'
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegTmp -Force
+          $ffmpegExe = Get-ChildItem -Path $ffmpegTmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $ffmpegTmp -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) { throw 'ffmpeg.exe/ffprobe.exe not found in release zip' }
+          $ffmpegBinDir = $ffmpegExe.DirectoryName
+          $ffmpegOutDir = Join-Path $components 'ffmpeg'
+          Copy-Item $ffmpegExe.FullName (Join-Path $ffmpegOutDir 'ffmpeg.exe') -Force
+          Copy-Item $ffprobeExe.FullName (Join-Path $ffmpegOutDir 'ffprobe.exe') -Force
+          Get-ChildItem -Path $ffmpegBinDir -Filter '*.dll' | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $ffmpegOutDir $_.Name) -Force
+          }
+          $ffmpegPath = Join-Path $ffmpegOutDir 'ffmpeg.exe'
+          $ffprobePath = Join-Path $ffmpegOutDir 'ffprobe.exe'
+          $ffmpegSha = (Get-FileHash -Algorithm SHA256 $ffmpegPath).Hash.ToLowerInvariant()
+          $ffprobeSha = (Get-FileHash -Algorithm SHA256 $ffprobePath).Hash.ToLowerInvariant()
+
+          $manifest = [ordered]@{
+            schema_version = 1
+            project = 'RushDrop'
+            component_set_id = "ytdlp-$ytdlpTag-deno-$denoTag-ffmpeg-$ffmpegVersion-lgpl-shared"
+            status = 'resolved_verified'
+            resolved_at_utc = (Get-Date).ToUniversalTime().ToString('o')
+            platform_triple = 'x86_64-pc-windows-msvc'
+            components = @(
+              [ordered]@{ id = 'yt-dlp'; role = 'extract_transfer_postprocess'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense' }
+              [ordered]@{ id = 'yt-dlp-ejs'; role = 'bundled_signature_solver'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'bundled_in_yt_dlp_executable'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense and bundled notices' }
+              [ordered]@{ id = 'deno'; role = 'javascript_runtime'; version = $denoTag; sha256 = $denoSha; relative_executable = 'components/deno/deno.exe'; compatibility_verified = $true; status = 'verified'; source_url = $denoAsset.browser_download_url; license = 'MIT' }
+              [ordered]@{ id = 'ffmpeg'; role = 'mux_transcode'; version = $ffmpegVersion; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'LGPL-2.1-or-later' }
+              [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = $ffmpegVersion; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'LGPL-2.1-or-later' }
+            )
+            note = 'Generated in GitHub Actions from pinned/verified official release assets (LGPL shared FFmpeg) and verified against upstream SHA-256 manifests.'
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $dist 'resolved-COMPONENT_LOCK.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
+
+      - name: Assemble dist/ Portable & Extension Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/rushdrop-win64/extension | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/rushdrop-win64/components | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop.exe dist/rushdrop-win64/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-cli.exe dist/rushdrop-win64/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-mcp.exe dist/rushdrop-win64/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-nmhost.exe dist/rushdrop-win64/
+          Copy-Item extension/* dist/rushdrop-win64/extension/ -Recurse
+          Copy-Item dist/components/* dist/rushdrop-win64/components/ -Recurse -Force
+          Copy-Item dist/resolved-COMPONENT_LOCK.json dist/rushdrop-win64/COMPONENT_LOCK.json -Force
+          Copy-Item THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rushdrop-win64/
+
+      - name: Smoke Test Packaged Component Lock & Shared FFmpeg DLLs
+        shell: pwsh
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = 'dist/rushdrop-win64/rushdrop-cli.exe'
+          $ffmpegVerOut = & 'dist/rushdrop-win64/components/ffmpeg/ffmpeg.exe' -version
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg.exe -version failed ($LASTEXITCODE)" }
+          $ffmpegVerOut | Select-Object -First 1
+          $ffprobeVerOut = & 'dist/rushdrop-win64/components/ffmpeg/ffprobe.exe' -version
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe.exe -version failed ($LASTEXITCODE)" }
+          $ffprobeVerOut | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path dist/smoke/data, dist/smoke/logs | Out-Null
+          try {
+            $jsonOut = & $cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components
+            if ($LASTEXITCODE -ne 0) {
+              throw "doctor --verify-components failed with exit code $LASTEXITCODE`: $jsonOut"
+            }
+            $doc = $jsonOut | ConvertFrom-Json
+            if ($doc.component_lock_status -ne 'resolved_verified') {
+              throw "Expected component_lock_status=resolved_verified, got $($doc.component_lock_status)"
+            }
+            if ($null -ne $doc.component_verify_error) {
+              throw "Component verification error: $($doc.component_verify_error)"
+            }
+            Write-Host "Packaged Windows component lock verified OK: component_lock_status=$($doc.component_lock_status)"
+          } finally {
+            & $cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop | Out-Null
+            Remove-Item -Recurse -Force dist/smoke -ErrorAction SilentlyContinue
+          }
+
+      - name: Compress Portable Release Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/rushdrop-win64/* -DestinationPath dist/rushdrop-win64-portable.zip -Force
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rushdrop-win64-portable
+          path: dist/rushdrop-win64-portable.zip
+
+  build-linux-release:
+    name: Build Linux x86_64 Portable & Extension Bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI system libraries (for egui/eframe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config xz-utils
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build Release Workspace
+        run: |
+          cargo build --release --workspace --target x86_64-unknown-linux-gnu
+
+      - name: Resolve and Verify Media Components (Linux x86_64 + SHA-256)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re, shutil, stat, tarfile, urllib.request, zipfile
+
+          headers = {"User-Agent": "rushdrop-release"}
+          token = os.environ.get("GITHUB_TOKEN")
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_bytes(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=180) as r:
+                  return r.read()
+
+          def fetch_json(url):
+              return json.loads(fetch_bytes(url).decode("utf-8"))
+
+          def download(url, dest):
+              req = urllib.request.Request(url, headers=headers)
+              h = hashlib.sha256()
+              with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
+                  while True:
+                      chunk = r.read(65536)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      f.write(chunk)
+              return h.hexdigest()
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def assert_sha(actual, expected, label):
+              if actual.lower() != expected.lower():
+                  raise SystemExit(f"{label} SHA-256 mismatch: expected {expected}, got {actual}")
+
+          def chmod_x(path):
+              os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+          dist = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist")
+          comps = os.path.join(dist, "components")
+          for sub in ("yt-dlp", "deno", "ffmpeg"):
+              os.makedirs(os.path.join(comps, sub), exist_ok=True)
+
+          # 1. yt-dlp_linux (pinned 2026.12.12)
+          ytdlp_tag = "2026.12.12"
+          rel = fetch_json(f"https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/{ytdlp_tag}")
+          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+          ytdlp_path = os.path.join(comps, "yt-dlp", "yt-dlp")
+          ytdlp_sha = download(assets["yt-dlp_linux"], ytdlp_path)
+          sums = fetch_bytes(assets["SHA2-256SUMS"]).decode("utf-8")
+          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_linux\s*$", sums)
+          if not m:
+              raise SystemExit("No SHA-256 entry for yt-dlp_linux")
+          assert_sha(ytdlp_sha, m.group(1), "yt-dlp_linux")
+          chmod_x(ytdlp_path)
+
+          # 2. deno (pinned v2.9.9)
+          deno_tag = "v2.9.9"
+          deno_asset_name = "deno-x86_64-unknown-linux-gnu.zip"
+          rel = fetch_json(f"https://api.github.com/repos/denoland/deno/releases/tags/{deno_tag}")
+          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+          deno_zip = os.path.join(dist, "deno.zip")
+          deno_zip_sha = download(assets[deno_asset_name], deno_zip)
+          sum_text = fetch_bytes(assets[f"{deno_asset_name}.sha256sum"]).decode("utf-8")
+          m = re.search(r"(?i)([0-9a-f]{64})", sum_text)
+          if not m:
+              raise SystemExit(f"Unable to parse deno sha256sum: {sum_text}")
+          assert_sha(deno_zip_sha, m.group(1), deno_asset_name)
+          deno_tmp = os.path.join(dist, "deno-unpack")
+          with zipfile.ZipFile(deno_zip) as zf:
+              zf.extractall(deno_tmp)
+          deno_path = os.path.join(comps, "deno", "deno")
+          found_deno = None
+          for root_d, _, files in os.walk(deno_tmp):
+              if "deno" in files:
+                  found_deno = os.path.join(root_d, "deno")
+                  break
+          if not found_deno:
+              raise SystemExit("deno binary not found in zip")
+          shutil.copy2(found_deno, deno_path)
+          chmod_x(deno_path)
+          deno_sha = sha256_file(deno_path)
+
+          # 3. FFmpeg / ffprobe (BtbN linux64-lgpl static; avoids LD_LIBRARY_PATH issues under env_clear)
+          rel = fetch_json("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest")
+          ffmpeg_candidates = []
+          for a in rel["assets"]:
+              m = re.match(r"^ffmpeg-(n\d+\.\d+)-latest-linux64-lgpl-\d+\.\d+\.tar\.xz$", a["name"])
+              if m:
+                  ffmpeg_candidates.append((a["name"], a, m.group(1)))
+          ffmpeg_candidates.sort(key=lambda item: item[0], reverse=True)
+          ffmpeg_asset = ffmpeg_candidates[0][1] if ffmpeg_candidates else None
+          ffmpeg_ver = ffmpeg_candidates[0][2] if ffmpeg_candidates else "n9.1"
+          sums_url = next((a["browser_download_url"] for a in rel["assets"] if a["name"] == "checksums.sha256"), None)
+          if not ffmpeg_asset or not sums_url:
+              raise SystemExit("ffmpeg linux64-lgpl archive or checksums.sha256 missing")
+          ffmpeg_tar = os.path.join(dist, ffmpeg_asset["name"])
+          ffmpeg_tar_sha = download(ffmpeg_asset["browser_download_url"], ffmpeg_tar)
+          sums = fetch_bytes(sums_url).decode("utf-8")
+          esc = re.escape(ffmpeg_asset["name"])
+          m = re.search(rf"(?im)^\s*([0-9a-f]{{64}})\s+\*?(?:\./)?{esc}\s*$", sums)
+          if not m:
+              raise SystemExit(f"No SHA-256 entry for {ffmpeg_asset['name']}")
+          assert_sha(ffmpeg_tar_sha, m.group(1), ffmpeg_asset["name"])
+          ffmpeg_tmp = os.path.join(dist, "ffmpeg-unpack")
+          with tarfile.open(ffmpeg_tar, "r:xz") as tf:
+              tf.extractall(ffmpeg_tmp)
+          found = {}
+          for root_d, _, files in os.walk(ffmpeg_tmp):
+              if os.path.basename(root_d) == "bin":
+                  for bin_name in ("ffmpeg", "ffprobe"):
+                      if bin_name in files:
+                          found[bin_name] = os.path.join(root_d, bin_name)
+          if "ffmpeg" not in found or "ffprobe" not in found:
+              raise SystemExit(f"ffmpeg/ffprobe missing in tar.xz: {found}")
+          ffmpeg_path = os.path.join(comps, "ffmpeg", "ffmpeg")
+          ffprobe_path = os.path.join(comps, "ffmpeg", "ffprobe")
+          shutil.copy2(found["ffmpeg"], ffmpeg_path)
+          shutil.copy2(found["ffprobe"], ffprobe_path)
+          chmod_x(ffmpeg_path)
+          chmod_x(ffprobe_path)
+          ffmpeg_sha = sha256_file(ffmpeg_path)
+          ffprobe_sha = sha256_file(ffprobe_path)
+
+          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_linux"
+          deno_url = f"https://github.com/denoland/deno/releases/download/{deno_tag}/{deno_asset_name}"
+          manifest = {
+              "schema_version": 1,
+              "project": "RushDrop",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-lgpl",
+              "status": "resolved_verified",
+              "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "platform_triple": "x86_64-unknown-linux-gnu",
+              "components": [
+                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
+                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
+                  {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
+                  {"id": "ffmpeg", "role": "mux_transcode", "version": ffmpeg_ver, "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_asset["browser_download_url"], "license": "LGPL-2.1-or-later"},
+                  {"id": "ffprobe", "role": "media_inspection", "version": ffmpeg_ver, "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_asset["browser_download_url"], "license": "LGPL-2.1-or-later"},
+              ],
+              "note": "Generated in GitHub Actions from pinned/verified official release assets (LGPL static FFmpeg) and verified against upstream SHA-256 manifests.",
+          }
+          with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print("Linux component lock resolved OK:", manifest["component_set_id"])
+          PY
+
+      - name: Assemble dist/ Linux Portable Package
+        run: |
+          mkdir -p dist/rushdrop-linux-x86_64/extension dist/rushdrop-linux-x86_64/components
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop dist/rushdrop-linux-x86_64/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-cli dist/rushdrop-linux-x86_64/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-mcp dist/rushdrop-linux-x86_64/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-nmhost dist/rushdrop-linux-x86_64/
+          chmod +x dist/rushdrop-linux-x86_64/rushdrop dist/rushdrop-linux-x86_64/rushdrop-cli dist/rushdrop-linux-x86_64/rushdrop-mcp dist/rushdrop-linux-x86_64/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-linux-x86_64/extension/
+          cp -r dist/components/* dist/rushdrop-linux-x86_64/components/
+          cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-linux-x86_64/COMPONENT_LOCK.json
+          cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-linux-x86_64/
+
+      - name: Smoke Test Packaged Linux Component Lock & FFmpeg
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          set -euo pipefail
+          dist/rushdrop-linux-x86_64/components/ffmpeg/ffmpeg -version | head -n 1
+          dist/rushdrop-linux-x86_64/components/ffmpeg/ffprobe -version | head -n 1
+          mkdir -p dist/smoke/data dist/smoke/logs
+          cleanup() {
+            dist/rushdrop-linux-x86_64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true
+            rm -rf dist/smoke
+          }
+          trap cleanup EXIT
+          JSON_OUT=$(dist/rushdrop-linux-x86_64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; print("Packaged Linux component lock verified OK")' "$JSON_OUT"
+
+      - name: Compress Portable Release Tarball
+        run: |
+          tar -czf dist/rushdrop-linux-x86_64-portable.tar.gz -C dist/rushdrop-linux-x86_64 .
+
+      - name: Build, Smoke-Test & Export fnOS NAS Docker Image
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="rushdrop-nas:${GITHUB_REF_NAME:-dev}"
+          docker build -f docker/Dockerfile.nas -t "$IMAGE_TAG" --build-arg DIST_DIR=dist/rushdrop-linux-x86_64 .
+
+          SMOKE_TOKEN="ci_smoke_token_1234"
+          SMOKE_DIR="$(mktemp -d)"
+          mkdir -p "$SMOKE_DIR/downloads" "$SMOKE_DIR/data" "$SMOKE_DIR/logs"
+          cleanup_nas() {
+            docker rm -f rushdrop-nas-smoke >/dev/null 2>&1 || true
+            rm -rf "$SMOKE_DIR" 2>/dev/null || true
+          }
+          trap cleanup_nas EXIT
+
+          docker run -d --name rushdrop-nas-smoke \
+            -p 127.0.0.1:18765:18765 \
+            -e RUSHDROP_LAN_DROP_TOKEN="$SMOKE_TOKEN" \
+            -v "$SMOKE_DIR/downloads:/downloads" \
+            -v "$SMOKE_DIR/data:/data" \
+            -v "$SMOKE_DIR/logs:/logs" \
+            "$IMAGE_TAG"
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18765/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          if ! docker ps --filter "name=rushdrop-nas-smoke" --format '{{.Names}}' | grep -q rushdrop-nas-smoke; then
+            echo "ERROR: rushdrop-nas-smoke exited early! Container logs:"
+            docker logs rushdrop-nas-smoke || true
+            exit 1
+          fi
+
+          # 1. Packaged component lock inside container
+          DOC_JSON=$(docker exec rushdrop-nas-smoke rushdrop-cli --no-autostart --json doctor --verify-components)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; print("NAS container doctor OK")' "$DOC_JSON"
+
+          # 2. Mobile web UI HTML
+          curl -fsS http://127.0.0.1:18765/ | grep -q "RushDrop"
+
+          # 3. Unauthenticated request must return 401
+          CODE_UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18765/api/status)
+          test "$CODE_UNAUTH" = "401"
+
+          # 4. Authenticated status confirms nas_mode=true
+          ST_JSON=$(curl -fsS -H "Authorization: Bearer $SMOKE_TOKEN" http://127.0.0.1:18765/api/status)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["nas_mode"] is True, d; print("NAS /api/status OK:", d)' "$ST_JSON"
+
+          # 5. Authenticated /api/add -> visible in /api/tasks
+          ADD_JSON=$(curl -fsS -X POST -H "Authorization: Bearer $SMOKE_TOKEN" -H "Content-Type: application/json" \
+            -d '{"url":"https://example.com/fnos-smoke.zip"}' http://127.0.0.1:18765/api/add)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and len(d["added"])==1, d' "$ADD_JSON"
+          TASKS_JSON=$(curl -fsS -H "Authorization: Bearer $SMOKE_TOKEN" http://127.0.0.1:18765/api/tasks)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert any("fnos-smoke.zip" in str(t.get("file_name")) for t in d["tasks"]), d; print("NAS /api/add + /api/tasks OK")' "$TASKS_JSON"
+
+          # 6. Zero token leakage in container logs and daemon logs
+          if docker logs rushdrop-nas-smoke 2>&1 | grep -q "$SMOKE_TOKEN"; then
+            echo "ERROR: Token leaked in docker logs!" && exit 1
+          fi
+          if grep -rn "$SMOKE_TOKEN" "$SMOKE_DIR/logs" 2>/dev/null; then
+            echo "ERROR: Token leaked in /logs!" && exit 1
+          fi
+          echo "NAS Docker container smoke test PASSED"
+
+          docker rm -f rushdrop-nas-smoke >/dev/null 2>&1 || true
+          docker tag "$IMAGE_TAG" rushdrop-nas:latest
+          docker save rushdrop-nas:latest | gzip -6 > dist/rushdrop-fnos-docker-image.tar.gz
+          cp docker/fnos/docker-compose.yml dist/docker-compose.fnos.yml
+          ls -lh dist/rushdrop-fnos-docker-image.tar.gz dist/docker-compose.fnos.yml
+
+      - name: Upload Linux Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rushdrop-linux-x86_64-portable
+          path: |
+            dist/rushdrop-linux-x86_64-portable.tar.gz
+            dist/rushdrop-fnos-docker-image.tar.gz
+            dist/docker-compose.fnos.yml
+
+  build-macos-release:
+    name: Build macOS ARM64 Portable & Extension Bundle
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build Release Workspace
+        run: |
+          cargo build --release --workspace --target aarch64-apple-darwin
+
+      - name: Resolve and Verify Media Components (macOS arm64 + SHA-256)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re, shutil, stat, urllib.request, zipfile
+
+          headers = {"User-Agent": "rushdrop-release"}
+          token = os.environ.get("GITHUB_TOKEN")
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_bytes(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=180) as r:
+                  return r.read()
+
+          def fetch_json(url):
+              return json.loads(fetch_bytes(url).decode("utf-8"))
+
+          def download(url, dest):
+              req = urllib.request.Request(url, headers=headers)
+              h = hashlib.sha256()
+              with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
+                  while True:
+                      chunk = r.read(65536)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      f.write(chunk)
+              return h.hexdigest()
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def assert_sha(actual, expected, label):
+              if actual.lower() != expected.lower():
+                  raise SystemExit(f"{label} SHA-256 mismatch: expected {expected}, got {actual}")
+
+          def chmod_x(path):
+              os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+          dist = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist")
+          comps = os.path.join(dist, "components")
+          for sub in ("yt-dlp", "deno", "ffmpeg"):
+              os.makedirs(os.path.join(comps, sub), exist_ok=True)
+
+          # 1. yt-dlp_macos (pinned 2026.12.12)
+          ytdlp_tag = "2026.12.12"
+          rel = fetch_json(f"https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/{ytdlp_tag}")
+          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+          ytdlp_path = os.path.join(comps, "yt-dlp", "yt-dlp")
+          ytdlp_sha = download(assets["yt-dlp_macos"], ytdlp_path)
+          sums = fetch_bytes(assets["SHA2-256SUMS"]).decode("utf-8")
+          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_macos\s*$", sums)
+          if not m:
+              raise SystemExit("No SHA-256 entry for yt-dlp_macos")
+          assert_sha(ytdlp_sha, m.group(1), "yt-dlp_macos")
+          chmod_x(ytdlp_path)
+
+          # 2. deno (pinned v2.9.9)
+          deno_tag = "v2.9.9"
+          deno_asset_name = "deno-aarch64-apple-darwin.zip"
+          rel = fetch_json(f"https://api.github.com/repos/denoland/deno/releases/tags/{deno_tag}")
+          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+          deno_zip = os.path.join(dist, "deno.zip")
+          deno_zip_sha = download(assets[deno_asset_name], deno_zip)
+          sum_text = fetch_bytes(assets[f"{deno_asset_name}.sha256sum"]).decode("utf-8")
+          m = re.search(r"(?i)([0-9a-f]{64})", sum_text)
+          if not m:
+              raise SystemExit(f"Unable to parse deno sha256sum: {sum_text}")
+          assert_sha(deno_zip_sha, m.group(1), deno_asset_name)
+          deno_tmp = os.path.join(dist, "deno-unpack")
+          with zipfile.ZipFile(deno_zip) as zf:
+              zf.extractall(deno_tmp)
+          deno_path = os.path.join(comps, "deno", "deno")
+          found_deno = None
+          for root_d, _, files in os.walk(deno_tmp):
+              if "deno" in files:
+                  found_deno = os.path.join(root_d, "deno")
+                  break
+          if not found_deno:
+              raise SystemExit("deno binary not found in zip")
+          shutil.copy2(found_deno, deno_path)
+          chmod_x(deno_path)
+          deno_sha = sha256_file(deno_path)
+
+          # 3. Static macOS arm64 FFmpeg & ffprobe (eugeneware/ffmpeg-static b6.1.1, pinned SHA-256)
+          ffmpeg_tag = "b6.1.1"
+          ffmpeg_url = f"https://github.com/eugeneware/ffmpeg-static/releases/download/{ffmpeg_tag}/ffmpeg-darwin-arm64"
+          ffprobe_url = f"https://github.com/eugeneware/ffmpeg-static/releases/download/{ffmpeg_tag}/ffprobe-darwin-arm64"
+          ffmpeg_exp = "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"
+          ffprobe_exp = "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64"
+          ffmpeg_path = os.path.join(comps, "ffmpeg", "ffmpeg")
+          ffprobe_path = os.path.join(comps, "ffmpeg", "ffprobe")
+          ffmpeg_sha = download(ffmpeg_url, ffmpeg_path)
+          ffprobe_sha = download(ffprobe_url, ffprobe_path)
+          assert_sha(ffmpeg_sha, ffmpeg_exp, "ffmpeg-darwin-arm64")
+          assert_sha(ffprobe_sha, ffprobe_exp, "ffprobe-darwin-arm64")
+          chmod_x(ffmpeg_path)
+          chmod_x(ffprobe_path)
+
+          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_macos"
+          deno_url = f"https://github.com/denoland/deno/releases/download/{deno_tag}/{deno_asset_name}"
+          manifest = {
+              "schema_version": 1,
+              "project": "RushDrop",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_tag}",
+              "status": "resolved_verified",
+              "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "platform_triple": "aarch64-apple-darwin",
+              "components": [
+                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
+                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
+                  {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
+                  {"id": "ffmpeg", "role": "mux_transcode", "version": ffmpeg_tag, "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_url, "license": "GPL-3.0-or-later"},
+                  {"id": "ffprobe", "role": "media_inspection", "version": ffmpeg_tag, "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffprobe_url, "license": "GPL-3.0-or-later"},
+              ],
+              "note": "Generated in GitHub Actions from pinned/verified official release assets (static arm64 FFmpeg) and verified against upstream SHA-256 digests.",
+          }
+          with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print("macOS component lock resolved OK:", manifest["component_set_id"])
+          PY
+
+      - name: Assemble dist/ macOS ARM64 Portable Package
+        run: |
+          mkdir -p dist/rushdrop-macos-arm64/extension dist/rushdrop-macos-arm64/components
+          cp target/aarch64-apple-darwin/release/rushdrop dist/rushdrop-macos-arm64/
+          cp target/aarch64-apple-darwin/release/rushdrop-cli dist/rushdrop-macos-arm64/
+          cp target/aarch64-apple-darwin/release/rushdrop-mcp dist/rushdrop-macos-arm64/
+          cp target/aarch64-apple-darwin/release/rushdrop-nmhost dist/rushdrop-macos-arm64/
+          chmod +x dist/rushdrop-macos-arm64/rushdrop dist/rushdrop-macos-arm64/rushdrop-cli dist/rushdrop-macos-arm64/rushdrop-mcp dist/rushdrop-macos-arm64/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-macos-arm64/extension/
+          cp -r dist/components/* dist/rushdrop-macos-arm64/components/
+          cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-macos-arm64/COMPONENT_LOCK.json
+          cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-macos-arm64/
+
+      - name: Smoke Test Packaged macOS Component Lock & FFmpeg
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          set -euo pipefail
+          dist/rushdrop-macos-arm64/components/ffmpeg/ffmpeg -version | head -n 1
+          dist/rushdrop-macos-arm64/components/ffmpeg/ffprobe -version | head -n 1
+          mkdir -p dist/smoke/data dist/smoke/logs
+          cleanup() {
+            dist/rushdrop-macos-arm64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true
+            rm -rf dist/smoke
+          }
+          trap cleanup EXIT
+          JSON_OUT=$(dist/rushdrop-macos-arm64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; print("Packaged macOS component lock verified OK")' "$JSON_OUT"
+
+      - name: Compress Portable Release Tarball
+        run: |
+          tar -czf dist/rushdrop-macos-arm64-portable.tar.gz -C dist/rushdrop-macos-arm64 .
+
+      - name: Upload macOS Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rushdrop-macos-arm64-portable
+          path: dist/rushdrop-macos-arm64-portable.tar.gz
+
+  publish-release:
+    name: Publish 3-Platform Assets & SHA256SUMS to GitHub Release
+    needs:
+      - build-windows-release
+      - build-linux-release
+      - build-macos-release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Push fnOS NAS Docker Image to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}-nas"
+          echo "Loading offline image tarball for GHCR push -> $IMAGE_REPO"
+          docker load -i dist/rushdrop-fnos-docker-image.tar.gz
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          VER_TAG="${GITHUB_REF_NAME}"
+          docker tag rushdrop-nas:latest "$IMAGE_REPO:$VER_TAG"
+          docker tag rushdrop-nas:latest "$IMAGE_REPO:latest"
+          docker push "$IMAGE_REPO:$VER_TAG"
+          docker push "$IMAGE_REPO:latest"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum rushdrop-win64-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-fnos-docker-image.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/rushdrop-win64-portable.zip
+            dist/rushdrop-linux-x86_64-portable.tar.gz
+            dist/rushdrop-macos-arm64-portable.tar.gz
+            dist/rushdrop-fnos-docker-image.tar.gz
+            dist/docker-compose.fnos.yml
+            dist/SHA256SUMS.txt

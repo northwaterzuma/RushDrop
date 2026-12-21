@@ -1,0 +1,17 @@
+[package]
+name = "rushdrop-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rushdrop-cli"
+path = "src/main.rs"
+
+[dependencies]
+mdm-ipc.workspace = true
+mdm-app.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true

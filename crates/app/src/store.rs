@@ -1,0 +1,471 @@
+//! Durable pure-Rust atomic JSON + WAL state store with crash recovery reconciliation.
+//! Never persists ephemeral `ContextRecord` credentials/cookies to disk.
+
+use crate::model::{HandoffRecord, TaskRecord};
+use chrono::Utc;
+use mdm_ipc::{CURRENT_SCHEMA_VERSION, ErrorCode, ErrorDetail, TaskState};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+fn default_max_connections() -> u8 {
+    8
+}
+
+fn default_network_mode() -> String {
+    "system".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lan_drop_port() -> u16 {
+    crate::lan_drop::DEFAULT_LAN_DROP_PORT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub schema_version: u32,
+    pub saved_at_utc: String,
+    pub next_task_counter: u64,
+    pub next_attempt_counter: u64,
+    pub tasks: BTreeMap<String, TaskRecord>,
+    pub handoffs: Vec<HandoffRecord>,
+    pub tombstones: Vec<(String, String, u64)>,
+    pub add_url_history: Vec<String>,
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub global_rate_limit_bps: u64,
+    #[serde(default = "default_max_connections")]
+    pub default_max_connections: u8,
+    #[serde(default = "default_network_mode")]
+    pub network_mode: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub ytdlp_cookies_file: Option<String>,
+    #[serde(default)]
+    pub ytdlp_cookies_from_browser: Option<String>,
+    #[serde(default)]
+    pub default_download_dir: Option<String>,
+    #[serde(default)]
+    pub use_system_cjk_font: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "crate::model::default_category_rules")]
+    pub category_rules: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub completion_action: crate::scheduler::CompletionActionConfig,
+    #[serde(default)]
+    pub sync_subscriptions: BTreeMap<String, crate::sync::SyncSubscription>,
+    #[serde(default)]
+    pub grabber_history: Vec<mdm_engine::GrabberRunSummary>,
+    #[serde(default = "default_true")]
+    pub clipboard_monitor_enabled: bool,
+    #[serde(default)]
+    pub browser_auto_start_without_dialog: bool,
+    #[serde(default)]
+    pub browser_extension_id: Option<String>,
+    #[serde(default)]
+    pub lan_drop_enabled: bool,
+    #[serde(default = "default_lan_drop_port")]
+    pub lan_drop_port: u16,
+    #[serde(default)]
+    pub lan_drop_token: Option<String>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            saved_at_utc: Utc::now().to_rfc3339(),
+            next_task_counter: 1,
+            next_attempt_counter: 1,
+            tasks: BTreeMap::new(),
+            handoffs: Vec::new(),
+            tombstones: Vec::new(),
+            add_url_history: Vec::new(),
+            close_to_tray: true,
+            global_rate_limit_bps: 0,
+            default_max_connections: default_max_connections(),
+            network_mode: default_network_mode(),
+            proxy_url: None,
+            ytdlp_cookies_file: None,
+            ytdlp_cookies_from_browser: None,
+            default_download_dir: None,
+            use_system_cjk_font: false,
+            launch_at_startup: false,
+            category_rules: crate::model::default_category_rules(),
+            completion_action: crate::scheduler::CompletionActionConfig::default(),
+            sync_subscriptions: BTreeMap::new(),
+            grabber_history: Vec::new(),
+            clipboard_monitor_enabled: true,
+            browser_auto_start_without_dialog: false,
+            browser_extension_id: None,
+            lan_drop_enabled: false,
+            lan_drop_port: default_lan_drop_port(),
+            lan_drop_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WalEntry {
+    UpsertTask { task: TaskRecord },
+    RemoveTask { task_id: String },
+    UpdateHistory { add_url_history: Vec<String> },
+}
+
+pub trait StateRepository {
+    fn load(&self) -> Result<Option<PersistedState>, ErrorDetail>;
+    fn save(&self, state: &PersistedState) -> Result<(), ErrorDetail>;
+    fn append_wal_event(&self, event: &WalEntry) -> Result<(), ErrorDetail>;
+}
+
+/// Resolves the default data root directory:
+/// `RUSHDROP_DATA_DIR` / `RUSTCATCH_DATA_DIR` (if non-empty) -> `<exe_dir>/data` -> `./data`.
+pub fn default_data_directory() -> PathBuf {
+    for key in ["RUSHDROP_DATA_DIR", "RUSTCATCH_DATA_DIR"] {
+        if let Ok(env_dir) = std::env::var(key) {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|parent| parent.join("data")))
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
+
+#[derive(Debug, Clone)]
+pub struct JsonWalStore {
+    root_dir: PathBuf,
+}
+
+impl JsonWalStore {
+    pub fn new(root_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&root_dir);
+        Self { root_dir }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root_dir.join("state.json")
+    }
+
+    pub fn backup_path(&self) -> PathBuf {
+        self.root_dir.join("state.json.bak")
+    }
+
+    pub fn wal_path(&self) -> PathBuf {
+        self.root_dir.join("wal.jsonl")
+    }
+
+    fn check_disk_schema_version(path: &Path) -> Result<(), ErrorDetail> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return Ok(());
+        };
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(ver) = val.get("schema_version").and_then(|v| v.as_u64()) {
+                if ver > CURRENT_SCHEMA_VERSION as u64 {
+                    return Err(ErrorDetail {
+                        code: ErrorCode::UnsupportedVersion,
+                        message: format!(
+                            "Refusing to overwrite state file schema_version {} > supported {}",
+                            ver, CURRENT_SCHEMA_VERSION
+                        ),
+                        retryable: false,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_snapshot_file(path: &Path) -> Result<Option<PersistedState>, ErrorDetail> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to read {}: {}", path.display(), e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(ver) = val.get("schema_version").and_then(|v| v.as_u64()) {
+                if ver > CURRENT_SCHEMA_VERSION as u64 {
+                    return Err(ErrorDetail {
+                        code: ErrorCode::UnsupportedVersion,
+                        message: format!(
+                            "State schema_version {} is newer than supported {}",
+                            ver, CURRENT_SCHEMA_VERSION
+                        ),
+                        retryable: false,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+        }
+        let state: PersistedState = serde_json::from_slice(&bytes).map_err(|e| ErrorDetail {
+            code: ErrorCode::InvalidRequest,
+            message: format!("Corrupt state JSON {}: {}", path.display(), e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        if state.schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(ErrorDetail {
+                code: ErrorCode::UnsupportedVersion,
+                message: format!(
+                    "State schema_version {} is newer than supported {}",
+                    state.schema_version, CURRENT_SCHEMA_VERSION
+                ),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        Ok(Some(state))
+    }
+
+    fn replay_wal(&self, state: &mut PersistedState) -> Result<bool, ErrorDetail> {
+        let wal = self.wal_path();
+        if !wal.exists() {
+            return Ok(false);
+        }
+        let file = File::open(&wal).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to open WAL: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        let mut applied = false;
+        for line_res in BufReader::new(file).lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Ignore a partially-written trailing WAL line caused by sudden crash
+            let Ok(entry) = serde_json::from_str::<WalEntry>(trimmed) else {
+                continue;
+            };
+            match entry {
+                WalEntry::UpsertTask { task } => {
+                    state.tasks.insert(task.task_id.clone(), task);
+                    applied = true;
+                }
+                WalEntry::RemoveTask { task_id } => {
+                    state.tasks.remove(&task_id);
+                    applied = true;
+                }
+                WalEntry::UpdateHistory { add_url_history } => {
+                    state.add_url_history = add_url_history;
+                    applied = true;
+                }
+            }
+        }
+        Ok(applied)
+    }
+
+    fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == ErrorKind::PermissionDenied && attempt < 2 => {
+                    last_err = Some(err);
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(ErrorKind::PermissionDenied, "rename retry exhausted")
+        }))
+    }
+}
+
+impl StateRepository for JsonWalStore {
+    fn load(&self) -> Result<Option<PersistedState>, ErrorDetail> {
+        let main_path = self.state_path();
+        let bak_path = self.backup_path();
+
+        let mut loaded = match Self::load_snapshot_file(&main_path) {
+            Ok(Some(state)) => Some(state),
+            Ok(None) => Self::load_snapshot_file(&bak_path)?,
+            Err(err) if err.code == ErrorCode::UnsupportedVersion => return Err(err),
+            Err(_) => Self::load_snapshot_file(&bak_path)?,
+        };
+
+        let wal_exists = self.wal_path().exists();
+        if loaded.is_none() && wal_exists {
+            let mut empty = PersistedState::default();
+            if self.replay_wal(&mut empty)? {
+                loaded = Some(empty);
+            }
+        } else if let Some(ref mut state) = loaded {
+            let _ = self.replay_wal(state)?;
+        }
+
+        Ok(loaded)
+    }
+
+    fn save(&self, state: &PersistedState) -> Result<(), ErrorDetail> {
+        if state.schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(ErrorDetail {
+                code: ErrorCode::UnsupportedVersion,
+                message: format!(
+                    "Refusing to write unsupported schema_version {}",
+                    state.schema_version
+                ),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        fs::create_dir_all(&self.root_dir).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to create data directory: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+
+        let main_path = self.state_path();
+        Self::check_disk_schema_version(&main_path)?;
+
+        let tmp_path = self.root_dir.join("state.json.tmp");
+        let serialized = serde_json::to_vec_pretty(state).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("State serialization failed: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+
+        {
+            let mut tf = File::create(&tmp_path).map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to create temp state file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            tf.write_all(&serialized).map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to write temp state file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            tf.sync_all().map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("Failed to fsync temp state file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        }
+
+        if main_path.exists() {
+            let _ = fs::copy(&main_path, self.backup_path());
+        }
+
+        Self::rename_with_retry(&tmp_path, &main_path).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to replace state.json atomically: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+
+        if let Ok(dir) = File::open(&self.root_dir) {
+            let _ = dir.sync_all();
+        }
+
+        let wal = self.wal_path();
+        if wal.exists() {
+            let _ = File::create(&wal);
+        }
+
+        Ok(())
+    }
+
+    fn append_wal_event(&self, event: &WalEntry) -> Result<(), ErrorDetail> {
+        fs::create_dir_all(&self.root_dir).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to create data directory: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        let line = serde_json::to_string(event).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("WAL serialization failed: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.wal_path())
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to open WAL: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        writeln!(f, "{}", line).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to write WAL: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        f.sync_all().map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to sync WAL: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        Ok(())
+    }
+}
+
+/// Reconciles in-flight task states recovered after an unclean exit or crash.
+/// Returns the number of reconciled tasks.
+pub fn reconcile_recovered_state(state: &mut PersistedState) -> usize {
+    let mut reconciled = 0usize;
+    for task in state.tasks.values_mut() {
+        match task.state {
+            TaskState::Running
+            | TaskState::Resolving
+            | TaskState::Finishing
+            | TaskState::Pausing => {
+                task.state = TaskState::Paused;
+                task.attempt_id = None;
+                task.phase = None;
+                task.reason = Some("已从上次中断状态恢复，点击恢复继续".to_string());
+                task.revision += 1;
+                reconciled += 1;
+            }
+            TaskState::Cancelling => {
+                task.state = TaskState::Cancelled;
+                task.attempt_id = None;
+                task.phase = None;
+                task.revision += 1;
+                reconciled += 1;
+            }
+            _ => {}
+        }
+    }
+    reconciled
+}

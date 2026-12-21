@@ -1,0 +1,27 @@
+services:
+  rushdrop-nas:
+    # 方式一：在线拉取 GitHub Container Registry 镜像（推荐）
+    # 方式二：若国内网络拉取慢，请先在 GitHub Release 下载 rushdrop-fnos-docker-image.tar.gz
+    #        并在飞牛 Docker -> 镜像 -> 本地导入，然后把 image 改为 rushdrop-nas:latest
+    image: ghcr.io/northwaterzuma/rushdrop-nas:latest
+    container_name: rushdrop-nas
+    restart: unless-stopped
+    ports:
+      - "18765:18765"
+    environment:
+      - TZ=Asia/Shanghai
+      - RUSHDROP_NAS_MODE=1
+      - RUSHDROP_LAN_DROP_ENABLED=1
+      - RUSHDROP_LAN_DROP_PORT=18765
+      # 必改：设置你的专属访问口令（鸿蒙/iPhone/安卓浏览器访问时输入，切勿泄露到公网）
+      - RUSHDROP_LAN_DROP_TOKEN=change_me_to_your_token
+      # 可选：如需在 NAS 下载 YouTube/Facebook 等站点，填写局域网代理地址（socks5:// 会自动升级 socks5h://）
+      # - RUSHDROP_PROXY_URL=http://192.168.1.2:7890
+      - RUSHDROP_DOWNLOAD_DIR=/downloads
+      - RUSHDROP_DATA_DIR=/data
+      - RUSHDROP_LOG_DIR=/logs
+    volumes:
+      # 改为飞牛 NAS 上真实的存储空间下载目录（可在文件管理中右键查看路径）
+      - /vol1/1000/Downloads:/downloads
+      - ./data:/data
+      - ./logs:/logs

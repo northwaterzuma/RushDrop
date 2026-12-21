@@ -32,7 +32,6 @@ COMMON_FLAGS=(
   --disable-debug
   --disable-autodetect
   --disable-avdevice
-  --disable-postproc
   --disable-asm
   --enable-ffmpeg
   --enable-ffprobe

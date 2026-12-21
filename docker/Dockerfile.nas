@@ -32,7 +32,9 @@ RUN chmod +x /opt/rushdrop/rushdrop /opt/rushdrop/rushdrop-cli \
                 /opt/rushdrop/components/ffmpeg/ffmpeg \
                 /opt/rushdrop/components/ffmpeg/ffprobe \
     && (! ldd /opt/rushdrop/rushdrop | grep -q "not found" || (ldd /opt/rushdrop/rushdrop && exit 1)) \
-    && (! ldd /opt/rushdrop/rushdrop-cli | grep -q "not found" || (ldd /opt/rushdrop/rushdrop-cli && exit 1))
+    && (! ldd /opt/rushdrop/rushdrop-cli | grep -q "not found" || (ldd /opt/rushdrop/rushdrop-cli && exit 1)) \
+    && (! ldd /opt/rushdrop/components/ffmpeg/ffmpeg | grep -q "not found" || (ldd /opt/rushdrop/components/ffmpeg/ffmpeg && exit 1)) \
+    && (! ldd /opt/rushdrop/components/ffmpeg/ffprobe | grep -q "not found" || (ldd /opt/rushdrop/components/ffmpeg/ffprobe && exit 1))
 
 ENV PATH="/opt/rushdrop:${PATH}"
 

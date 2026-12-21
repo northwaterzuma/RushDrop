@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-app"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-engine"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-ipc"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "chrono",
  "hex",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-tools"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "chrono",
  "hex",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "rushdrop-cli"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "clap",
  "mdm-app",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "rushdrop-labserver"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "hex",
  "mdm-engine",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "rushdrop-mcp"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "mdm-app",
  "mdm-ipc",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "rushdrop-nmhost"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "hex",
  "hmac",

@@ -27,7 +27,35 @@ jobs:
         run: |
           cargo build --release --workspace --target x86_64-pc-windows-msvc
 
-      - name: Resolve and Verify Media Components (Pinned Versions + LGPL Shared FFmpeg + SHA-256)
+      - name: Cache Minimal Remux FFmpeg (Windows x64)
+        id: ffmpeg-cache-win
+        uses: actions/cache@v4
+        with:
+          path: dist/components/ffmpeg
+          key: remux-ffmpeg-windows-n9.1-${{ hashFiles('scripts/build_remux_ffmpeg.sh') }}
+
+      - name: Set up MSYS2 (for static minimal remux FFmpeg)
+        if: steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-zlib
+            make
+            pkgconf
+            diffutils
+            curl
+            tar
+
+      - name: Build Minimal Remux FFmpeg (Windows x64)
+        if: steps.ffmpeg-cache-win.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash scripts/build_remux_ffmpeg.sh windows "$(cygpath -u "$GITHUB_WORKSPACE")/dist/components/ffmpeg" n9.1
+
+      - name: Resolve and Verify Media Components (Pinned Versions + Minimal Remux FFmpeg + SHA-256)
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -95,50 +123,22 @@ jobs:
           Copy-Item $denoExe.FullName $denoPath -Force
           $denoSha = (Get-FileHash -Algorithm SHA256 $denoPath).Hash.ToLowerInvariant()
 
-          # 3. FFmpeg / ffprobe (win64-lgpl-shared + mandatory checksums.sha256)
-          # Shared DLL build avoids duplicating ~164 MB static libs across ffmpeg.exe and ffprobe.exe
-          # and drops unused GPL encoders while keeping 100% lossless `-c copy` remuxing.
+          # 3. FFmpeg / ffprobe (custom static minimal remux-only n9.1 built in CI, zero codecs/filters)
           $ffmpegVersion = 'n9.1'
-          $ffmpegRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest'
-          $ffmpegAsset = $ffmpegRelease.assets | Where-Object { $_.name -match '^ffmpeg-(n\d+\.\d+)-latest-win64-lgpl-shared-\d+\.\d+\.zip$' } | Sort-Object name -Descending | Select-Object -First 1
-          if ($ffmpegAsset -and $ffmpegAsset.name -match '^ffmpeg-(n\d+\.\d+)-') {
-            $ffmpegVersion = $Matches[1]
-          }
-          $ffmpegSumAsset = $ffmpegRelease.assets | Where-Object { $_.name -eq 'checksums.sha256' } | Select-Object -First 1
-          if (-not $ffmpegAsset -or -not $ffmpegSumAsset) {
-            throw 'ffmpeg win64-lgpl-shared archive or checksums.sha256 missing in BtbN latest release'
-          }
-          $ffmpegZip = Join-Path $dist 'ffmpeg.zip'
-          Invoke-WebRequest -Headers $headers -Uri $ffmpegAsset.browser_download_url -OutFile $ffmpegZip
-          $ffmpegSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ffmpegSumAsset.browser_download_url).Content)
-          $escapedZipName = [regex]::Escape($ffmpegAsset.name)
-          $ffmpegSumLine = $ffmpegSumsText -split "`n" | Where-Object { $_ -match "(?i)^\s*([0-9a-f]{64})\s+\*?(?:\./)?$escapedZipName\s*$" } | Select-Object -First 1
-          if (-not $ffmpegSumLine) {
-            throw "No SHA-256 entry for $($ffmpegAsset.name) in checksums.sha256"
-          }
-          $ffmpegExpectedZipSha = ($ffmpegSumLine.Trim() -split '\s+')[0]
-          $null = Assert-FileSha256 $ffmpegZip $ffmpegExpectedZipSha $ffmpegAsset.name
-          $ffmpegTmp = Join-Path $dist 'ffmpeg-unpack'
-          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegTmp -Force
-          $ffmpegExe = Get-ChildItem -Path $ffmpegTmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
-          $ffprobeExe = Get-ChildItem -Path $ffmpegTmp -Recurse -Filter 'ffprobe.exe' | Select-Object -First 1
-          if (-not $ffmpegExe -or -not $ffprobeExe) { throw 'ffmpeg.exe/ffprobe.exe not found in release zip' }
-          $ffmpegBinDir = $ffmpegExe.DirectoryName
+          $ffmpegSourceUrl = "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/$ffmpegVersion.tar.gz"
           $ffmpegOutDir = Join-Path $components 'ffmpeg'
-          Copy-Item $ffmpegExe.FullName (Join-Path $ffmpegOutDir 'ffmpeg.exe') -Force
-          Copy-Item $ffprobeExe.FullName (Join-Path $ffmpegOutDir 'ffprobe.exe') -Force
-          Get-ChildItem -Path $ffmpegBinDir -Filter '*.dll' | ForEach-Object {
-            Copy-Item $_.FullName (Join-Path $ffmpegOutDir $_.Name) -Force
-          }
           $ffmpegPath = Join-Path $ffmpegOutDir 'ffmpeg.exe'
           $ffprobePath = Join-Path $ffmpegOutDir 'ffprobe.exe'
+          if (-not (Test-Path $ffmpegPath) -or -not (Test-Path $ffprobePath)) {
+            throw "Minimal remux ffmpeg.exe/ffprobe.exe missing in $ffmpegOutDir"
+          }
           $ffmpegSha = (Get-FileHash -Algorithm SHA256 $ffmpegPath).Hash.ToLowerInvariant()
           $ffprobeSha = (Get-FileHash -Algorithm SHA256 $ffprobePath).Hash.ToLowerInvariant()
 
           $manifest = [ordered]@{
             schema_version = 1
             project = 'RushDrop'
-            component_set_id = "ytdlp-$ytdlpTag-deno-$denoTag-ffmpeg-$ffmpegVersion-lgpl-shared"
+            component_set_id = "ytdlp-$ytdlpTag-deno-$denoTag-ffmpeg-$ffmpegVersion-remux"
             status = 'resolved_verified'
             resolved_at_utc = (Get-Date).ToUniversalTime().ToString('o')
             platform_triple = 'x86_64-pc-windows-msvc'
@@ -146,10 +146,10 @@ jobs:
               [ordered]@{ id = 'yt-dlp'; role = 'extract_transfer_postprocess'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense' }
               [ordered]@{ id = 'yt-dlp-ejs'; role = 'bundled_signature_solver'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'bundled_in_yt_dlp_executable'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense and bundled notices' }
               [ordered]@{ id = 'deno'; role = 'javascript_runtime'; version = $denoTag; sha256 = $denoSha; relative_executable = 'components/deno/deno.exe'; compatibility_verified = $true; status = 'verified'; source_url = $denoAsset.browser_download_url; license = 'MIT' }
-              [ordered]@{ id = 'ffmpeg'; role = 'mux_transcode'; version = $ffmpegVersion; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'LGPL-2.1-or-later' }
-              [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = $ffmpegVersion; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'LGPL-2.1-or-later' }
+              [ordered]@{ id = 'ffmpeg'; role = 'remux_only'; version = "$ffmpegVersion-remux"; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegSourceUrl; license = 'LGPL-2.1-or-later' }
+              [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = "$ffmpegVersion-remux"; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegSourceUrl; license = 'LGPL-2.1-or-later' }
             )
-            note = 'Generated in GitHub Actions from pinned/verified official release assets (LGPL shared FFmpeg) and verified against upstream SHA-256 manifests.'
+            note = 'Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (SChannel TLS, zero codecs/filters).'
           }
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path $dist 'resolved-COMPONENT_LOCK.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
@@ -168,19 +168,15 @@ jobs:
           Copy-Item dist/resolved-COMPONENT_LOCK.json dist/rushdrop-win64/COMPONENT_LOCK.json -Force
           Copy-Item THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rushdrop-win64/
 
-      - name: Smoke Test Packaged Component Lock & Shared FFmpeg DLLs
+      - name: Smoke Test Packaged Component Lock & Minimal Remux FFmpeg
         shell: pwsh
         env:
           RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $cli = 'dist/rushdrop-win64/rushdrop-cli.exe'
-          $ffmpegVerOut = & 'dist/rushdrop-win64/components/ffmpeg/ffmpeg.exe' -version
-          if ($LASTEXITCODE -ne 0) { throw "ffmpeg.exe -version failed ($LASTEXITCODE)" }
-          $ffmpegVerOut | Select-Object -First 1
-          $ffprobeVerOut = & 'dist/rushdrop-win64/components/ffmpeg/ffprobe.exe' -version
-          if ($LASTEXITCODE -ne 0) { throw "ffprobe.exe -version failed ($LASTEXITCODE)" }
-          $ffprobeVerOut | Select-Object -First 1
+          python scripts/verify_remux_ffmpeg.py dist/rushdrop-win64/components/ffmpeg
+          if ($LASTEXITCODE -ne 0) { throw "verify_remux_ffmpeg.py failed ($LASTEXITCODE)" }
           New-Item -ItemType Directory -Force -Path dist/smoke/data, dist/smoke/logs | Out-Null
           try {
             $jsonOut = & $cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components
@@ -221,7 +217,7 @@ jobs:
       - name: Install Linux GUI system libraries (for egui/eframe)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config xz-utils
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config xz-utils build-essential zlib1g-dev
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -231,6 +227,18 @@ jobs:
       - name: Build Release Workspace
         run: |
           cargo build --release --workspace --target x86_64-unknown-linux-gnu
+
+      - name: Cache Minimal Remux FFmpeg (Linux x86_64)
+        id: ffmpeg-cache-linux
+        uses: actions/cache@v4
+        with:
+          path: dist/components/ffmpeg
+          key: remux-ffmpeg-linux-n9.1-${{ hashFiles('scripts/build_remux_ffmpeg.sh') }}
+
+      - name: Build Minimal Remux FFmpeg (Linux x86_64)
+        if: steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/build_remux_ffmpeg.sh linux "$GITHUB_WORKSPACE/dist/components/ffmpeg" n9.1
 
       - name: Resolve and Verify Media Components (Linux x86_64 + SHA-256)
         env:
@@ -323,44 +331,13 @@ jobs:
           chmod_x(deno_path)
           deno_sha = sha256_file(deno_path)
 
-          # 3. FFmpeg / ffprobe (BtbN linux64-lgpl static; avoids LD_LIBRARY_PATH issues under env_clear)
-          rel = fetch_json("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest")
-          ffmpeg_candidates = []
-          for a in rel["assets"]:
-              m = re.match(r"^ffmpeg-(n\d+\.\d+)-latest-linux64-lgpl-\d+\.\d+\.tar\.xz$", a["name"])
-              if m:
-                  ffmpeg_candidates.append((a["name"], a, m.group(1)))
-          ffmpeg_candidates.sort(key=lambda item: item[0], reverse=True)
-          ffmpeg_asset = ffmpeg_candidates[0][1] if ffmpeg_candidates else None
-          ffmpeg_ver = ffmpeg_candidates[0][2] if ffmpeg_candidates else "n9.1"
-          sums_url = next((a["browser_download_url"] for a in rel["assets"] if a["name"] == "checksums.sha256"), None)
-          if not ffmpeg_asset or not sums_url:
-              raise SystemExit("ffmpeg linux64-lgpl archive or checksums.sha256 missing")
-          ffmpeg_tar = os.path.join(dist, ffmpeg_asset["name"])
-          ffmpeg_tar_sha = download(ffmpeg_asset["browser_download_url"], ffmpeg_tar)
-          sums = fetch_bytes(sums_url).decode("utf-8")
-          esc = re.escape(ffmpeg_asset["name"])
-          m = re.search(rf"(?im)^\s*([0-9a-f]{{64}})\s+\*?(?:\./)?{esc}\s*$", sums)
-          if not m:
-              raise SystemExit(f"No SHA-256 entry for {ffmpeg_asset['name']}")
-          assert_sha(ffmpeg_tar_sha, m.group(1), ffmpeg_asset["name"])
-          ffmpeg_tmp = os.path.join(dist, "ffmpeg-unpack")
-          with tarfile.open(ffmpeg_tar, "r:xz") as tf:
-              tf.extractall(ffmpeg_tmp)
-          found = {}
-          for root_d, _, files in os.walk(ffmpeg_tmp):
-              if os.path.basename(root_d) == "bin":
-                  for bin_name in ("ffmpeg", "ffprobe"):
-                      if bin_name in files:
-                          found[bin_name] = os.path.join(root_d, bin_name)
-          if "ffmpeg" not in found or "ffprobe" not in found:
-              raise SystemExit(f"ffmpeg/ffprobe missing in tar.xz: {found}")
+          # 3. FFmpeg / ffprobe (custom minimal remux-only n9.1 built in CI, OpenSSL TLS, zero codecs/filters)
+          ffmpeg_ver = "n9.1"
+          ffmpeg_source_url = f"https://github.com/FFmpeg/FFmpeg/archive/refs/tags/{ffmpeg_ver}.tar.gz"
           ffmpeg_path = os.path.join(comps, "ffmpeg", "ffmpeg")
           ffprobe_path = os.path.join(comps, "ffmpeg", "ffprobe")
-          shutil.copy2(found["ffmpeg"], ffmpeg_path)
-          shutil.copy2(found["ffprobe"], ffprobe_path)
-          chmod_x(ffmpeg_path)
-          chmod_x(ffprobe_path)
+          if not os.path.isfile(ffmpeg_path) or not os.path.isfile(ffprobe_path):
+              raise SystemExit("Minimal remux ffmpeg/ffprobe missing in dist/components/ffmpeg")
           ffmpeg_sha = sha256_file(ffmpeg_path)
           ffprobe_sha = sha256_file(ffprobe_path)
 
@@ -369,7 +346,7 @@ jobs:
           manifest = {
               "schema_version": 1,
               "project": "RushDrop",
-              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-lgpl",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-remux",
               "status": "resolved_verified",
               "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "platform_triple": "x86_64-unknown-linux-gnu",
@@ -377,10 +354,10 @@ jobs:
                   {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
                   {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
                   {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
-                  {"id": "ffmpeg", "role": "mux_transcode", "version": ffmpeg_ver, "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_asset["browser_download_url"], "license": "LGPL-2.1-or-later"},
-                  {"id": "ffprobe", "role": "media_inspection", "version": ffmpeg_ver, "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_asset["browser_download_url"], "license": "LGPL-2.1-or-later"},
+                  {"id": "ffmpeg", "role": "remux_only", "version": f"{ffmpeg_ver}-remux", "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-3.0-or-later"},
+                  {"id": "ffprobe", "role": "media_inspection", "version": f"{ffmpeg_ver}-remux", "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-3.0-or-later"},
               ],
-              "note": "Generated in GitHub Actions from pinned/verified official release assets (LGPL static FFmpeg) and verified against upstream SHA-256 manifests.",
+              "note": "Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (OpenSSL TLS, zero codecs/filters).",
           }
           with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -400,13 +377,12 @@ jobs:
           cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-linux-x86_64/COMPONENT_LOCK.json
           cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-linux-x86_64/
 
-      - name: Smoke Test Packaged Linux Component Lock & FFmpeg
+      - name: Smoke Test Packaged Linux Component Lock & Minimal Remux FFmpeg
         env:
           RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
         run: |
           set -euo pipefail
-          dist/rushdrop-linux-x86_64/components/ffmpeg/ffmpeg -version | head -n 1
-          dist/rushdrop-linux-x86_64/components/ffmpeg/ffprobe -version | head -n 1
+          python3 scripts/verify_remux_ffmpeg.py dist/rushdrop-linux-x86_64/components/ffmpeg
           mkdir -p dist/smoke/data dist/smoke/logs
           cleanup() {
             dist/rushdrop-linux-x86_64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true
@@ -518,6 +494,18 @@ jobs:
         run: |
           cargo build --release --workspace --target aarch64-apple-darwin
 
+      - name: Cache Minimal Remux FFmpeg (macOS ARM64)
+        id: ffmpeg-cache-macos
+        uses: actions/cache@v4
+        with:
+          path: dist/components/ffmpeg
+          key: remux-ffmpeg-macos-n9.1-${{ hashFiles('scripts/build_remux_ffmpeg.sh') }}
+
+      - name: Build Minimal Remux FFmpeg (macOS ARM64)
+        if: steps.ffmpeg-cache-macos.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/build_remux_ffmpeg.sh macos "$GITHUB_WORKSPACE/dist/components/ffmpeg" n9.1
+
       - name: Resolve and Verify Media Components (macOS arm64 + SHA-256)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -609,27 +597,22 @@ jobs:
           chmod_x(deno_path)
           deno_sha = sha256_file(deno_path)
 
-          # 3. Static macOS arm64 FFmpeg & ffprobe (eugeneware/ffmpeg-static b6.1.1, pinned SHA-256)
-          ffmpeg_tag = "b6.1.1"
-          ffmpeg_url = f"https://github.com/eugeneware/ffmpeg-static/releases/download/{ffmpeg_tag}/ffmpeg-darwin-arm64"
-          ffprobe_url = f"https://github.com/eugeneware/ffmpeg-static/releases/download/{ffmpeg_tag}/ffprobe-darwin-arm64"
-          ffmpeg_exp = "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"
-          ffprobe_exp = "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64"
+          # 3. FFmpeg / ffprobe (custom minimal remux-only n9.1 built in CI, SecureTransport TLS, zero codecs/filters)
+          ffmpeg_ver = "n9.1"
+          ffmpeg_source_url = f"https://github.com/FFmpeg/FFmpeg/archive/refs/tags/{ffmpeg_ver}.tar.gz"
           ffmpeg_path = os.path.join(comps, "ffmpeg", "ffmpeg")
           ffprobe_path = os.path.join(comps, "ffmpeg", "ffprobe")
-          ffmpeg_sha = download(ffmpeg_url, ffmpeg_path)
-          ffprobe_sha = download(ffprobe_url, ffprobe_path)
-          assert_sha(ffmpeg_sha, ffmpeg_exp, "ffmpeg-darwin-arm64")
-          assert_sha(ffprobe_sha, ffprobe_exp, "ffprobe-darwin-arm64")
-          chmod_x(ffmpeg_path)
-          chmod_x(ffprobe_path)
+          if not os.path.isfile(ffmpeg_path) or not os.path.isfile(ffprobe_path):
+              raise SystemExit("Minimal remux ffmpeg/ffprobe missing in dist/components/ffmpeg")
+          ffmpeg_sha = sha256_file(ffmpeg_path)
+          ffprobe_sha = sha256_file(ffprobe_path)
 
           ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_macos"
           deno_url = f"https://github.com/denoland/deno/releases/download/{deno_tag}/{deno_asset_name}"
           manifest = {
               "schema_version": 1,
               "project": "RushDrop",
-              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_tag}",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-remux",
               "status": "resolved_verified",
               "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "platform_triple": "aarch64-apple-darwin",
@@ -637,10 +620,10 @@ jobs:
                   {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
                   {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
                   {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
-                  {"id": "ffmpeg", "role": "mux_transcode", "version": ffmpeg_tag, "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_url, "license": "GPL-3.0-or-later"},
-                  {"id": "ffprobe", "role": "media_inspection", "version": ffmpeg_tag, "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffprobe_url, "license": "GPL-3.0-or-later"},
+                  {"id": "ffmpeg", "role": "remux_only", "version": f"{ffmpeg_ver}-remux", "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-2.1-or-later"},
+                  {"id": "ffprobe", "role": "media_inspection", "version": f"{ffmpeg_ver}-remux", "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-2.1-or-later"},
               ],
-              "note": "Generated in GitHub Actions from pinned/verified official release assets (static arm64 FFmpeg) and verified against upstream SHA-256 digests.",
+              "note": "Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (SecureTransport TLS, zero codecs/filters).",
           }
           with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -660,13 +643,12 @@ jobs:
           cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-macos-arm64/COMPONENT_LOCK.json
           cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-macos-arm64/
 
-      - name: Smoke Test Packaged macOS Component Lock & FFmpeg
+      - name: Smoke Test Packaged macOS Component Lock & Minimal Remux FFmpeg
         env:
           RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
         run: |
           set -euo pipefail
-          dist/rushdrop-macos-arm64/components/ffmpeg/ffmpeg -version | head -n 1
-          dist/rushdrop-macos-arm64/components/ffmpeg/ffprobe -version | head -n 1
+          python3 scripts/verify_remux_ffmpeg.py dist/rushdrop-macos-arm64/components/ffmpeg
           mkdir -p dist/smoke/data dist/smoke/logs
           cleanup() {
             dist/rushdrop-macos-arm64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a minimal lossless-remux-only FFmpeg + ffprobe (no video/audio codecs, no filters).
+# Build a minimal lossless-remux-only FFmpeg + ffprobe (zero encoders, minimal aac probe decoder for ADTS/HLS, no filters).
 # Usage: scripts/build_remux_ffmpeg.sh <windows|linux|macos> <output_dir> [ffmpeg_tag]
 
 PLATFORM="${1:?missing platform (windows|linux|macos)}"
@@ -27,6 +27,7 @@ COMMON_FLAGS=(
   --disable-everything
   --disable-encoders
   --disable-decoders
+  --enable-decoder=aac
   --disable-filters
   --disable-doc
   --disable-debug

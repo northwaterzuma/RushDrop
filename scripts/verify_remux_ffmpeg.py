@@ -239,17 +239,18 @@ def main() -> int:
             raise AssertionError("Expected --enable-parsers in ffmpeg -buildconf")
     print(f"CAPABILITIES_OK muxers={len(muxers)} demuxers={len(demuxers)} protocols={len(protocols)} bsfs={len(bsfs)}")
 
-    # 3. Zero-codec assertion
+    # 3. Codec assertion (zero encoders; only minimal aac probe decoder allowed for ADTS/HLS)
     if not args.allow_full_ffmpeg:
         enc_out = run_cmd([str(ffmpeg), "-hide_banner", "-encoders"])
         dec_out = run_cmd([str(ffmpeg), "-hide_banner", "-decoders"])
         enc_codecs = parse_capability_names(enc_out, r"^\s*[VAS][F.][S.][X.][B.][D.]\s+([^\s]+)\s+")
         dec_codecs = parse_capability_names(dec_out, r"^\s*[VAS][F.][S.][X.][B.][D.]\s+([^\s]+)\s+")
-        if enc_codecs or dec_codecs:
+        extra_dec = dec_codecs - {"aac"}
+        if enc_codecs or extra_dec:
             raise AssertionError(
-                f"Expected zero codecs in remux build, found encoders={sorted(enc_codecs)[:10]} decoders={sorted(dec_codecs)[:10]}"
+                f"Expected zero encoders and only aac probe decoder in remux build, found encoders={sorted(enc_codecs)[:10]} extra_decoders={sorted(extra_dec)[:10]}"
             )
-        print("ZERO_CODECS_OK")
+        print(f"REMUX_CODECS_OK encoders=0 decoders={sorted(dec_codecs)}")
 
     # 4. Real lossless remux (MP4 -> MKV -> MPEG-TS) + ffprobe inspection
     tmp = Path(tempfile.mkdtemp(prefix="rd_remux_"))

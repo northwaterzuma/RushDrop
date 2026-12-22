@@ -111,10 +111,74 @@
     "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
   const WEIBO_CONTAINER_SELECTORS =
     '[class*="VideoBox"], [class*="FeedVideo"], [class*="video_box"], [class*="card-video"], [class*="media-video"], [class*="video-player"]';
+  const SHADOW_HOST_SELECTORS =
+    "bwp-video, shreddit-player, ytd-player, vm-player, media-controller, mux-player, video-player, d-player";
 
   function isWeiboHost() {
     const h = (location.hostname || "").toLowerCase();
     return h === "weibo.com" || h.endsWith(".weibo.com") || h === "video.weibo.com";
+  }
+  const weiboHost = isWeiboHost();
+
+  const trackedCandidates = new Set();
+  const visibleCandidates = new Set();
+  let rafPending = false;
+  let viewportListenersBound = false;
+
+  const intersectionObs =
+    typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(
+          (entries) => {
+            let changed = false;
+            for (const entry of entries) {
+              if (entry.isIntersecting && entry.intersectionRatio > 0) {
+                if (!visibleCandidates.has(entry.target)) {
+                  visibleCandidates.add(entry.target);
+                  changed = true;
+                }
+              } else if (visibleCandidates.delete(entry.target)) {
+                removeBarRecord(entry.target);
+                changed = true;
+              }
+            }
+            syncViewportListenerBinding();
+            if (changed) {
+              scheduleLayoutSync();
+            }
+          },
+          { root: null, rootMargin: "32px", threshold: [0, 0.1] }
+        )
+      : null;
+
+  const resizeObs =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => {
+          if (visibleCandidates.size > 0) {
+            scheduleLayoutSync();
+          }
+        })
+      : null;
+
+  function scheduleLayoutSync() {
+    if (rafPending || document.hidden) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      updateFloatingBars();
+    });
+  }
+
+  function syncViewportListenerBinding() {
+    const shouldBind = visibleCandidates.size > 0 && !document.hidden;
+    if (shouldBind && !viewportListenersBound) {
+      viewportListenersBound = true;
+      window.addEventListener("scroll", scheduleLayoutSync, { passive: true });
+      window.addEventListener("resize", scheduleLayoutSync, { passive: true });
+    } else if (!shouldBind && viewportListenersBound) {
+      viewportListenersBound = false;
+      window.removeEventListener("scroll", scheduleLayoutSync);
+      window.removeEventListener("resize", scheduleLayoutSync);
+    }
   }
 
   function defaultButtonLabel(compact) {
@@ -501,40 +565,62 @@
     return rec;
   }
 
-  function collectCandidateElements(root, depth, out, seen) {
-    if (!root || depth > 6) return;
-    if (!seen) seen = new Set();
-    if (root.querySelectorAll) {
-      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-      const direct = root.querySelectorAll(CANDIDATE_SELECTORS);
-      for (const el of direct) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
+  function registerCandidateElement(el) {
+    if (!el || el.nodeType !== 1 || trackedCandidates.has(el) || dismissedElements.has(el)) {
+      return;
+    }
+    trackedCandidates.add(el);
+    if (intersectionObs) {
+      intersectionObs.observe(el);
+    } else {
+      visibleCandidates.add(el);
+    }
+    if (resizeObs) {
+      resizeObs.observe(el);
+    }
+    scheduleLayoutSync();
+  }
+
+  function scanAddedSubtree(root, depth) {
+    if (!root || depth > 5) return;
+    if (root.nodeType === 1) {
+      if (root.matches && root.matches(CANDIDATE_SELECTORS)) {
+        registerCandidateElement(root);
+      } else if (
+        weiboHost &&
+        root.matches &&
+        root.matches(WEIBO_CONTAINER_SELECTORS) &&
+        root.querySelector &&
+        root.querySelector('video, img, canvas, svg, [class*="play"]')
+      ) {
+        registerCandidateElement(root);
+      }
+      if (root.shadowRoot) {
+        scanAddedSubtree(root.shadowRoot, depth + 1);
+      }
+    }
+    if (!root.querySelectorAll) return;
+    const direct = root.querySelectorAll(CANDIDATE_SELECTORS);
+    for (const el of direct) {
+      registerCandidateElement(el);
+      if (el.shadowRoot) {
+        scanAddedSubtree(el.shadowRoot, depth + 1);
+      }
+    }
+    if (weiboHost) {
+      const wbDirect = root.querySelectorAll(WEIBO_CONTAINER_SELECTORS);
+      for (const el of wbDirect) {
+        if (el.querySelector && el.querySelector('video, img, canvas, svg, [class*="play"]')) {
+          registerCandidateElement(el);
         }
       }
-      if (isWeiboHost()) {
-        const wbDirect = root.querySelectorAll(WEIBO_CONTAINER_SELECTORS);
-        for (const el of wbDirect) {
-          if (seen.has(el)) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width > vw * 0.95 && r.height > vh * 0.92) continue;
-          if (
-            el.querySelector &&
-            !el.querySelector('video, img, canvas, svg, [class*="play"]')
-          ) {
-            continue;
-          }
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      const all = root.querySelectorAll("*");
-      for (const el of all) {
-        if (el.shadowRoot) {
-          collectCandidateElements(el.shadowRoot, depth + 1, out, seen);
-        }
+    }
+    // Only inspect custom elements (hyphenated tags) or known player hosts for open shadowRoots,
+    // never `querySelectorAll("*")` across 10,000+ standard text/layout elements.
+    const shadowHosts = root.querySelectorAll(SHADOW_HOST_SELECTORS);
+    for (const host of shadowHosts) {
+      if (host.shadowRoot) {
+        scanAddedSubtree(host.shadowRoot, depth + 1);
       }
     }
   }
@@ -640,17 +726,24 @@
   function findVisibleVideos() {
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    const rawCandidates = [];
-    collectCandidateElements(document, 0, rawCandidates);
 
     const unique = new Set();
-    for (const raw of rawCandidates) {
+    for (const raw of Array.from(visibleCandidates)) {
+      if (!raw.isConnected) {
+        visibleCandidates.delete(raw);
+        trackedCandidates.delete(raw);
+        if (intersectionObs) intersectionObs.unobserve(raw);
+        if (resizeObs) resizeObs.unobserve(raw);
+        removeBarRecord(raw);
+        continue;
+      }
       if (!isValidCandidateRect(raw, vw, vh)) continue;
       const preferred = resolvePreferredMediaElement(raw, vw, vh);
       if (!preferred || dismissedElements.has(preferred)) continue;
       if (!isValidCandidateRect(preferred, vw, vh)) continue;
       unique.add(preferred);
     }
+    syncViewportListenerBinding();
 
     const deduped = Array.from(unique).filter((el) => {
       for (const other of unique) {
@@ -737,7 +830,21 @@
     }
   }
 
-  document.addEventListener("play", updateFloatingBars, true);
+  function onCapturedMediaEvent(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
+    for (const node of path) {
+      if (node && node.nodeType === 1 && (node.tagName === "VIDEO" || node.tagName === "BWP-VIDEO")) {
+        registerCandidateElement(node);
+        visibleCandidates.add(node);
+        syncViewportListenerBinding();
+        break;
+      }
+    }
+    scheduleLayoutSync();
+  }
+
+  document.addEventListener("play", onCapturedMediaEvent, true);
+  document.addEventListener("loadedmetadata", onCapturedMediaEvent, true);
   document.addEventListener(
     "click",
     (ev) => {
@@ -756,13 +863,30 @@
     }
   });
 
-  updateFloatingBars();
-  const obs = new MutationObserver(updateFloatingBars);
+  if (document.documentElement) {
+    scanAddedSubtree(document.documentElement, 0);
+  }
+  const obs = new MutationObserver((mutations) => {
+    if (location.href !== lastPageUrl) {
+      scheduleLayoutSync();
+    }
+    for (const m of mutations) {
+      if (!m.addedNodes || m.addedNodes.length === 0) continue;
+      for (const node of m.addedNodes) {
+        if (node.nodeType === 1) {
+          scanAddedSubtree(node, 0);
+        }
+      }
+    }
+  });
   if (document.documentElement) {
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
-  window.addEventListener("scroll", updateFloatingBars, { passive: true });
-  window.addEventListener("resize", updateFloatingBars, { passive: true });
-  document.addEventListener("fullscreenchange", updateFloatingBars);
-  setInterval(updateFloatingBars, 600);
+  document.addEventListener("fullscreenchange", scheduleLayoutSync);
+  document.addEventListener("visibilitychange", () => {
+    syncViewportListenerBinding();
+    if (!document.hidden && visibleCandidates.size > 0) {
+      scheduleLayoutSync();
+    }
+  });
 })();

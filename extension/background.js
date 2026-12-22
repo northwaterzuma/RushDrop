@@ -815,11 +815,18 @@ if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
 }
 
 if (typeof chrome !== "undefined" && chrome.webNavigation) {
-  chrome.webNavigation.onCommitted.addListener((details) => {
-    if (details.frameId === 0) {
+  const onTopFrameNav = (details) => {
+    if (details && details.frameId === 0) {
       bumpNavEpoch(details.tabId);
     }
-  });
+  };
+  chrome.webNavigation.onCommitted.addListener(onTopFrameNav);
+  if (chrome.webNavigation.onHistoryStateUpdated) {
+    chrome.webNavigation.onHistoryStateUpdated.addListener(onTopFrameNav);
+  }
+  if (chrome.webNavigation.onReferenceFragmentUpdated) {
+    chrome.webNavigation.onReferenceFragmentUpdated.addListener(onTopFrameNav);
+  }
 }
 
 if (typeof chrome !== "undefined" && chrome.tabs) {
@@ -830,6 +837,10 @@ if (typeof chrome !== "undefined" && chrome.tabs) {
 }
 
 if (typeof chrome !== "undefined" && chrome.webRequest) {
+  const MEDIA_WEBREQUEST_FILTER = {
+    urls: ["http://*/*", "https://*/*"],
+    types: ["media", "xmlhttprequest", "object", "other"]
+  };
   if (chrome.webRequest.onBeforeSendHeaders) {
     const captureHeaders = (details) => {
       if (details.tabId < 0) return;
@@ -842,26 +853,18 @@ if (typeof chrome !== "undefined" && chrome.webRequest) {
       }
       if (ref) trackRequestReferer(details.requestId, ref);
     };
-    try {
-      chrome.webRequest.onBeforeSendHeaders.addListener(
-        captureHeaders,
-        { urls: ["http://*/*", "https://*/*"] },
-        ["requestHeaders", "extraHeaders"]
-      );
-    } catch (_) {
-      chrome.webRequest.onBeforeSendHeaders.addListener(
-        captureHeaders,
-        { urls: ["http://*/*", "https://*/*"] },
-        ["requestHeaders"]
-      );
-    }
+    chrome.webRequest.onBeforeSendHeaders.addListener(
+      captureHeaders,
+      MEDIA_WEBREQUEST_FILTER,
+      ["requestHeaders"]
+    );
   }
   if (chrome.webRequest.onErrorOccurred) {
     chrome.webRequest.onErrorOccurred.addListener(
       (details) => {
         takeRequestReferer(details.requestId);
       },
-      { urls: ["http://*/*", "https://*/*"] }
+      MEDIA_WEBREQUEST_FILTER
     );
   }
   chrome.webRequest.onResponseStarted.addListener(
@@ -907,7 +910,7 @@ if (typeof chrome !== "undefined" && chrome.webRequest) {
       }
       tabMap.set(details.url, newCand);
     },
-    { urls: ["http://*/*", "https://*/*"] },
+    MEDIA_WEBREQUEST_FILTER,
     ["responseHeaders"]
   );
 }

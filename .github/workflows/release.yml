@@ -187,6 +187,9 @@ jobs:
             if ($doc.component_lock_status -ne 'resolved_verified') {
               throw "Expected component_lock_status=resolved_verified, got $($doc.component_lock_status)"
             }
+            if ($doc.compiled_features.bittorrent -ne $false) {
+              throw "Expected default build compiled_features.bittorrent=false, got $($doc.compiled_features.bittorrent)"
+            }
             if ($null -ne $doc.component_verify_error) {
               throw "Component verification error: $($doc.component_verify_error)"
             }
@@ -201,11 +204,57 @@ jobs:
         run: |
           Compress-Archive -Path dist/rushdrop-win64/* -DestinationPath dist/rushdrop-win64-portable.zip -Force
 
+      - name: Build Optional BitTorrent Release Workspace (Windows x64 -bt)
+        run: |
+          cargo build --release --workspace --features bittorrent --target x86_64-pc-windows-msvc
+
+      - name: Assemble, Smoke-Test & Compress Windows x64 -bt Portable Package
+        shell: pwsh
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist/rushdrop-win64-bt/extension | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/rushdrop-win64-bt/components | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop.exe dist/rushdrop-win64-bt/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-cli.exe dist/rushdrop-win64-bt/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-mcp.exe dist/rushdrop-win64-bt/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-nmhost.exe dist/rushdrop-win64-bt/
+          Copy-Item extension/* dist/rushdrop-win64-bt/extension/ -Recurse
+          Copy-Item dist/components/* dist/rushdrop-win64-bt/components/ -Recurse -Force
+          Copy-Item dist/resolved-COMPONENT_LOCK.json dist/rushdrop-win64-bt/COMPONENT_LOCK.json -Force
+          Copy-Item THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rushdrop-win64-bt/
+          $cliBt = 'dist/rushdrop-win64-bt/rushdrop-cli.exe'
+          New-Item -ItemType Directory -Force -Path dist/smoke-bt/data, dist/smoke-bt/logs | Out-Null
+          try {
+            $jsonOut = & $cliBt --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --json doctor --verify-components
+            if ($LASTEXITCODE -ne 0) {
+              throw "BT doctor --verify-components failed with exit code $LASTEXITCODE`: $jsonOut"
+            }
+            $doc = $jsonOut | ConvertFrom-Json
+            if ($doc.component_lock_status -ne 'resolved_verified') {
+              throw "BT build expected component_lock_status=resolved_verified, got $($doc.component_lock_status)"
+            }
+            if ($doc.compiled_features.bittorrent -ne $true) {
+              throw "BT build expected compiled_features.bittorrent=true, got $($doc.compiled_features.bittorrent)"
+            }
+            if ($null -ne $doc.component_verify_error) {
+              throw "BT component verification error: $($doc.component_verify_error)"
+            }
+            Write-Host "Packaged Windows -bt build verified OK: bittorrent=$($doc.compiled_features.bittorrent)"
+          } finally {
+            & $cliBt --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --no-autostart --json daemon stop | Out-Null
+            Remove-Item -Recurse -Force dist/smoke-bt -ErrorAction SilentlyContinue
+          }
+          Compress-Archive -Path dist/rushdrop-win64-bt/* -DestinationPath dist/rushdrop-win64-bt-portable.zip -Force
+
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: rushdrop-win64-portable
-          path: dist/rushdrop-win64-portable.zip
+          path: |
+            dist/rushdrop-win64-portable.zip
+            dist/rushdrop-win64-bt-portable.zip
 
   build-linux-release:
     name: Build Linux x86_64 Portable & Extension Bundle
@@ -390,11 +439,40 @@ jobs:
           }
           trap cleanup EXIT
           JSON_OUT=$(dist/rushdrop-linux-x86_64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components)
-          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; print("Packaged Linux component lock verified OK")' "$JSON_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; assert d["compiled_features"]["bittorrent"] is False, d; print("Packaged Linux component lock verified OK")' "$JSON_OUT"
 
       - name: Compress Portable Release Tarball
         run: |
           tar -czf dist/rushdrop-linux-x86_64-portable.tar.gz -C dist/rushdrop-linux-x86_64 .
+
+      - name: Build Optional BitTorrent Release Workspace (Linux x86_64 -bt)
+        run: |
+          cargo build --release --workspace --features bittorrent --target x86_64-unknown-linux-gnu
+
+      - name: Assemble, Smoke-Test & Compress Linux x86_64 -bt Portable Package
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/rushdrop-linux-x86_64-bt/extension dist/rushdrop-linux-x86_64-bt/components
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop dist/rushdrop-linux-x86_64-bt/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-cli dist/rushdrop-linux-x86_64-bt/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-mcp dist/rushdrop-linux-x86_64-bt/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-nmhost dist/rushdrop-linux-x86_64-bt/
+          chmod +x dist/rushdrop-linux-x86_64-bt/rushdrop dist/rushdrop-linux-x86_64-bt/rushdrop-cli dist/rushdrop-linux-x86_64-bt/rushdrop-mcp dist/rushdrop-linux-x86_64-bt/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-linux-x86_64-bt/extension/
+          cp -r dist/components/* dist/rushdrop-linux-x86_64-bt/components/
+          cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-linux-x86_64-bt/COMPONENT_LOCK.json
+          cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-linux-x86_64-bt/
+          mkdir -p dist/smoke-bt/data dist/smoke-bt/logs
+          cleanup_bt() {
+            dist/rushdrop-linux-x86_64-bt/rushdrop-cli --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true
+            rm -rf dist/smoke-bt
+          }
+          trap cleanup_bt EXIT
+          JSON_OUT=$(dist/rushdrop-linux-x86_64-bt/rushdrop-cli --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --json doctor --verify-components)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; assert d["compiled_features"]["bittorrent"] is True, d; print("Packaged Linux -bt build verified OK")' "$JSON_OUT"
+          tar -czf dist/rushdrop-linux-x86_64-bt-portable.tar.gz -C dist/rushdrop-linux-x86_64-bt .
 
       - name: Build, Smoke-Test & Export fnOS NAS Docker Image
         run: |
@@ -467,7 +545,8 @@ jobs:
           docker tag "$IMAGE_TAG" rushdrop-nas:latest
           docker save rushdrop-nas:latest | gzip -6 > dist/rushdrop-fnos-docker-image.tar.gz
           cp docker/fnos/docker-compose.yml dist/docker-compose.fnos.yml
-          ls -lh dist/rushdrop-fnos-docker-image.tar.gz dist/docker-compose.fnos.yml
+          cp docker/synology/docker-compose.yml dist/docker-compose.synology.yml
+          ls -lh dist/rushdrop-fnos-docker-image.tar.gz dist/docker-compose.fnos.yml dist/docker-compose.synology.yml
 
       - name: Upload Linux Release Artifact
         uses: actions/upload-artifact@v4
@@ -475,8 +554,10 @@ jobs:
           name: rushdrop-linux-x86_64-portable
           path: |
             dist/rushdrop-linux-x86_64-portable.tar.gz
+            dist/rushdrop-linux-x86_64-bt-portable.tar.gz
             dist/rushdrop-fnos-docker-image.tar.gz
             dist/docker-compose.fnos.yml
+            dist/docker-compose.synology.yml
 
   build-macos-release:
     name: Build macOS ARM64 Portable & Extension Bundle
@@ -656,17 +737,48 @@ jobs:
           }
           trap cleanup EXIT
           JSON_OUT=$(dist/rushdrop-macos-arm64/rushdrop-cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components)
-          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; print("Packaged macOS component lock verified OK")' "$JSON_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; assert d["compiled_features"]["bittorrent"] is False, d; print("Packaged macOS component lock verified OK")' "$JSON_OUT"
 
       - name: Compress Portable Release Tarball
         run: |
           tar -czf dist/rushdrop-macos-arm64-portable.tar.gz -C dist/rushdrop-macos-arm64 .
 
+      - name: Build Optional BitTorrent Release Workspace (macOS ARM64 -bt)
+        run: |
+          cargo build --release --workspace --features bittorrent --target aarch64-apple-darwin
+
+      - name: Assemble, Smoke-Test & Compress macOS ARM64 -bt Portable Package
+        env:
+          RUSHDROP_DISABLE_REGISTRY_WRITES: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/rushdrop-macos-arm64-bt/extension dist/rushdrop-macos-arm64-bt/components
+          cp target/aarch64-apple-darwin/release/rushdrop dist/rushdrop-macos-arm64-bt/
+          cp target/aarch64-apple-darwin/release/rushdrop-cli dist/rushdrop-macos-arm64-bt/
+          cp target/aarch64-apple-darwin/release/rushdrop-mcp dist/rushdrop-macos-arm64-bt/
+          cp target/aarch64-apple-darwin/release/rushdrop-nmhost dist/rushdrop-macos-arm64-bt/
+          chmod +x dist/rushdrop-macos-arm64-bt/rushdrop dist/rushdrop-macos-arm64-bt/rushdrop-cli dist/rushdrop-macos-arm64-bt/rushdrop-mcp dist/rushdrop-macos-arm64-bt/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-macos-arm64-bt/extension/
+          cp -r dist/components/* dist/rushdrop-macos-arm64-bt/components/
+          cp dist/resolved-COMPONENT_LOCK.json dist/rushdrop-macos-arm64-bt/COMPONENT_LOCK.json
+          cp THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-macos-arm64-bt/
+          mkdir -p dist/smoke-bt/data dist/smoke-bt/logs
+          cleanup_bt() {
+            dist/rushdrop-macos-arm64-bt/rushdrop-cli --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --no-autostart --json daemon stop >/dev/null 2>&1 || true
+            rm -rf dist/smoke-bt
+          }
+          trap cleanup_bt EXIT
+          JSON_OUT=$(dist/rushdrop-macos-arm64-bt/rushdrop-cli --data-dir dist/smoke-bt/data --log-dir dist/smoke-bt/logs --json doctor --verify-components)
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["component_lock_status"]=="resolved_verified", d; assert d.get("component_verify_error") is None, d; assert d["compiled_features"]["bittorrent"] is True, d; print("Packaged macOS -bt build verified OK")' "$JSON_OUT"
+          tar -czf dist/rushdrop-macos-arm64-bt-portable.tar.gz -C dist/rushdrop-macos-arm64-bt .
+
       - name: Upload macOS Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: rushdrop-macos-arm64-portable
-          path: dist/rushdrop-macos-arm64-portable.tar.gz
+          path: |
+            dist/rushdrop-macos-arm64-portable.tar.gz
+            dist/rushdrop-macos-arm64-bt-portable.tar.gz
 
   publish-release:
     name: Publish 3-Platform Assets & SHA256SUMS to GitHub Release
@@ -677,6 +789,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all platform release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -708,7 +823,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum rushdrop-win64-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-fnos-docker-image.tar.gz rushdrop-ext-chromium-store.zip rushdrop-ext-firefox-amo.zip > SHA256SUMS.txt
+          sha256sum rushdrop-win64-portable.zip rushdrop-win64-bt-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-linux-x86_64-bt-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-macos-arm64-bt-portable.tar.gz rushdrop-fnos-docker-image.tar.gz rushdrop-ext-chromium-store.zip rushdrop-ext-firefox-amo.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
@@ -721,10 +836,14 @@ jobs:
           generate_release_notes: true
           files: |
             dist/rushdrop-win64-portable.zip
+            dist/rushdrop-win64-bt-portable.zip
             dist/rushdrop-linux-x86_64-portable.tar.gz
+            dist/rushdrop-linux-x86_64-bt-portable.tar.gz
             dist/rushdrop-macos-arm64-portable.tar.gz
+            dist/rushdrop-macos-arm64-bt-portable.tar.gz
             dist/rushdrop-fnos-docker-image.tar.gz
             dist/rushdrop-ext-chromium-store.zip
             dist/rushdrop-ext-firefox-amo.zip
             dist/docker-compose.fnos.yml
+            dist/docker-compose.synology.yml
             dist/SHA256SUMS.txt

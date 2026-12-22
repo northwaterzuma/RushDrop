@@ -2,7 +2,7 @@ name: RushDrop CI (Build, Test & Contract Verification)
 
 on:
   push:
-    branches: ["main", "master", "rustcatch/**"]
+    branches: ["main", "master", "rustcatch/**", "p6/**"]
   pull_request:
   workflow_dispatch:
 
@@ -35,6 +35,10 @@ jobs:
       - name: Run Offline Deterministic Verification Suite (P0..P5)
         run: |
           python3 tests/run_offline_verification.py
+
+      - name: Verify Multi-Channel Browser Extension Packaging
+        run: |
+          python3 scripts/package_extensions.py --verify
 
   rust-matrix-build:
     name: Rust Build & Test (${{ matrix.os }})
@@ -79,6 +83,10 @@ jobs:
       - name: Run Rust Workspace Unit & Integration Tests
         run: |
           cargo test --workspace --target ${{ matrix.target }}
+
+      - name: Run Optional BitTorrent Loopback Test (--features bittorrent)
+        run: |
+          cargo test -p mdm-engine --features bittorrent --test p6_t06_bittorrent --target ${{ matrix.target }}
 
       - name: Build Release Binaries (rushdrop, rushdrop-cli, rushdrop-mcp, rushdrop-nmhost)
         run: |

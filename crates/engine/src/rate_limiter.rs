@@ -74,4 +74,8 @@ impl SharedRateLimiter {
     pub fn total_consumed(&self) -> u64 {
         self.inner.lock().unwrap().total_consumed_bytes
     }
+
+    pub fn limit_bps(&self) -> u64 {
+        self.inner.lock().unwrap().rate_bytes_per_sec
+    }
 }

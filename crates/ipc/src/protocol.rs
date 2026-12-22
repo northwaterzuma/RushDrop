@@ -80,7 +80,7 @@ pub struct BrowserMeta {
     pub nav_epoch: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceSpec {
     DirectHttp {
@@ -117,6 +117,33 @@ pub enum SourceSpec {
         #[serde(default)]
         candidate_id: String,
     },
+    HuggingFace {
+        repo_id: String,
+        #[serde(default = "default_hf_repo_type")]
+        repo_type: String,
+        #[serde(default = "default_hf_revision")]
+        revision: String,
+        endpoint: String,
+        #[serde(default)]
+        include_globs: Vec<String>,
+        #[serde(default)]
+        exclude_globs: Vec<String>,
+    },
+    BitTorrent {
+        source: String,
+        #[serde(default)]
+        seed_ratio_limit: Option<f32>,
+        #[serde(default)]
+        max_upload_bps: Option<u64>,
+    },
+}
+
+fn default_hf_repo_type() -> String {
+    "model".to_string()
+}
+
+fn default_hf_revision() -> String {
+    "main".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -37,3 +37,9 @@ RustCatch is distributed under the **GNU General Public License v3.0 or later (G
 - Role: Bundled as `assets/fonts/NotoSansSC-subset.ttf` (static wght=400, subset to GB2312 common
   repertoire + ASCII) and embedded into the desktop app so Chinese menu/status text renders
   offline on all platforms. Font data is redistributed under OFL-1.1; it is not GPL-licensed.
+
+## 7. librqbit (Optional Feature `--features bittorrent` Only)
+- Repository: https://github.com/ikatson/rqbit
+- Version: `9.1.0`
+- License: Apache-2.0 (verified compatible with GPL-3.0-or-later; full transitive dependency scan of 636 packages reported zero AGPL/GPL-2.0-only/proprietary crates).
+- Role: Optional pure-Rust BitTorrent / magnet download engine behind non-default Cargo feature `bittorrent`. Excluded from default builds and default release binaries.

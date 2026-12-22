@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RushDrop Download & Media Bridge",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApd4CUqhyMySi8uzY2kv7GAoagQwDI9QRKPvnWJoOJB7fpJx33T4Na/7PeI6GVqJyjrHu8675nn6eJ31fzEhXyynYUrrPg5dab/+JAbMsGxDY1HE05hnv6WOfaw0V/2UA3oECEE2Jdcu0GfNCVp997HODC/Sfynx5bXHM84lG8qV7vB3JqMkfgalpaSNeVb1SqWgsJVUAeQGwp+dUp+6/hnurCCwQPkrGb51BqEfHliO0q/u1tC4HZei/F3DM4K/JS39k8/buex6bWPxJR9e17dmrvq/hWysVLRHQP859lRXfm2Hyv+uS1vxj77y/3B5ROPyalcn2J5/mgYl2F1HiSQIDAQAB",
   "description": "Fast native download handoff and media sniffer for RushDrop.",
   "icons": {

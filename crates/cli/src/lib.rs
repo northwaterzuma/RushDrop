@@ -34,17 +34,10 @@ pub fn generate_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extension_ids: &[String],
 ) -> serde_json::Value {
-    let origins: Vec<String> = allowed_extension_ids
-        .iter()
-        .map(|id| format!("chrome-extension://{}/", id.trim_matches('/')))
-        .collect();
-    serde_json::json!({
-        "name": "com.rushdrop.bridge",
-        "description": "RushDrop Native Messaging Host Bridge",
-        "path": host_exe_abs_path,
-        "type": "stdio",
-        "allowed_origins": origins
-    })
+    mdm_app::autostart::generate_chromium_native_host_manifest(
+        host_exe_abs_path,
+        allowed_extension_ids,
+    )
 }
 
 /// Generates a Firefox Native Messaging host manifest (`allowed_extensions`).
@@ -52,13 +45,7 @@ pub fn generate_firefox_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extensions: &[String],
 ) -> serde_json::Value {
-    serde_json::json!({
-        "name": "com.rushdrop.bridge",
-        "description": "RushDrop Native Messaging Host Bridge",
-        "path": host_exe_abs_path,
-        "type": "stdio",
-        "allowed_extensions": allowed_extensions
-    })
+    mdm_app::autostart::generate_firefox_native_host_manifest(host_exe_abs_path, allowed_extensions)
 }
 
 #[derive(Debug, Parser)]
@@ -120,6 +107,8 @@ pub enum Commands {
     Grabber(GrabberCmd),
     /// Manage periodic synchronization subscriptions
     Sync(SyncCmd),
+    /// Inspect or download Hugging Face model/dataset/space repositories
+    Hf(HfCmd),
     /// Control and inspect live GUI state
     Ui(UiCmd),
     /// Query redacted site-dialogue logs and run retention cleanup
@@ -130,6 +119,8 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Manage the optional token-protected LAN Web Drop server for phones/tablets
     LanDrop(LanDropCmd),
+    /// Manage the default-OFF, secret-protected aria2 JSON-RPC compatibility server
+    Aria2(Aria2Cmd),
     /// Generate Chrome/Edge Native Messaging host manifest
     RegisterHost(RegisterHostArgs),
 }
@@ -487,6 +478,77 @@ pub enum SyncSubcmd {
 }
 
 #[derive(Debug, Args)]
+pub struct HfCmd {
+    #[command(subcommand)]
+    pub action: HfSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HfSubcmd {
+    /// List and filter files in a Hugging Face repository via Tree API
+    Inspect {
+        repo_or_url: String,
+        #[arg(long, value_parser = ["model", "dataset", "space"])]
+        repo_type: Option<String>,
+        #[arg(long, default_value = "main")]
+        rev: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        include: Vec<String>,
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
+    /// Queue and download a Hugging Face repository as a single task with sub-files
+    Add {
+        repo_or_url: String,
+        #[arg(long, value_parser = ["model", "dataset", "space"])]
+        repo_type: Option<String>,
+        #[arg(long, default_value = "main")]
+        rev: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        include: Vec<String>,
+        #[arg(long)]
+        exclude: Vec<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        connections: Option<u8>,
+        #[arg(long)]
+        queued: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        timeout_sec: u64,
+    },
+    /// Manage Hugging Face access token stored outside state/logs
+    Token(HfTokenCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct HfTokenCmd {
+    #[command(subcommand)]
+    pub action: HfTokenSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HfTokenSubcmd {
+    /// Store Hugging Face token (prefer --token-stdin to avoid shell history)
+    Set {
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Remove stored Hugging Face token
+    Clear,
+    /// Show whether a Hugging Face token is configured (never prints token)
+    Status,
+}
+
+#[derive(Debug, Args)]
 pub struct UiCmd {
     #[command(subcommand)]
     pub action: UiSubcmd,
@@ -599,6 +661,29 @@ pub enum LanDropSubcmd {
 }
 
 #[derive(Debug, Args)]
+pub struct Aria2Cmd {
+    #[command(subcommand)]
+    pub action: Aria2Subcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Aria2Subcmd {
+    /// Show aria2 JSON-RPC server status (never prints secret)
+    Status,
+    /// Enable aria2 JSON-RPC compatibility server on 127.0.0.1:<port>
+    Enable {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        allow_origin: Vec<String>,
+    },
+    /// Disable aria2 JSON-RPC compatibility server
+    Disable,
+    /// Rotate aria2 RPC secret and hot-reload server
+    RotateSecret,
+}
+
+#[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Verify component binaries against COMPONENT_LOCK.json SHA-256 digests
     #[arg(long)]
@@ -613,6 +698,9 @@ pub struct RegisterHostArgs {
     /// Chrome/Edge extension ID allowed to connect via Native Messaging
     #[arg(long, default_value = mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID)]
     pub extension_id: String,
+    /// Additional comma-separated store/custom extension IDs (Chromium 32-char or Firefox user@domain)
+    #[arg(long, default_value = "")]
+    pub extra_extension_id: String,
     /// Write com.rushdrop.bridge.json manifest file to this path
     #[arg(long)]
     pub manifest_out: Option<PathBuf>,
@@ -714,7 +802,12 @@ fn handle_register_host(
         "edge" => vec![("edge", EDGE_NMH_SUBKEY)],
         "chromium" => vec![("chromium", CHROMIUM_NMH_SUBKEY)],
         "firefox" => vec![("firefox", FIREFOX_NMH_SUBKEY)],
-        _ => vec![("chrome", CHROME_NMH_SUBKEY), ("edge", EDGE_NMH_SUBKEY)],
+        _ => vec![
+            ("chrome", CHROME_NMH_SUBKEY),
+            ("edge", EDGE_NMH_SUBKEY),
+            ("chromium", CHROMIUM_NMH_SUBKEY),
+            ("firefox", FIREFOX_NMH_SUBKEY),
+        ],
     };
 
     let target_os = TargetOs::current();
@@ -795,19 +888,23 @@ fn handle_register_host(
     ))
     .to_string_lossy()
     .to_string();
-    let mut chromium_ids = vec![mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID.to_string()];
-    let requested_id = host_args.extension_id.trim();
-    if !requested_id.is_empty() && !chromium_ids.iter().any(|id| id == requested_id) {
-        chromium_ids.push(requested_id.to_string());
+    let mut combined_ids = vec![host_args.extension_id.trim().to_string()];
+    if !host_args.extra_extension_id.trim().is_empty() {
+        combined_ids.push(host_args.extra_extension_id.trim().to_string());
     }
+    let (chromium_ids, firefox_ids) =
+        mdm_app::autostart::partition_extension_ids(&combined_ids.join(","));
     let chromium_manifest = generate_native_host_manifest(&exe_path, &chromium_ids);
-    let firefox_manifest =
-        generate_firefox_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
+    let firefox_manifest = generate_firefox_native_host_manifest(&exe_path, &firefox_ids);
     let primary_manifest = if host_args.browser == "firefox" {
         firefox_manifest.clone()
     } else {
         chromium_manifest.clone()
     };
+    let firefox_manifest_path = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(mdm_app::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
 
     if host_args.manifest_out.is_some() || (host_args.install && target_os == TargetOs::Windows) {
         if let Some(parent) = manifest_path.parent()
@@ -829,6 +926,20 @@ fn handle_register_host(
             });
             return (10, serde_json::to_string(&err_val).unwrap_or_default());
         }
+        if host_args.install
+            && target_os == TargetOs::Windows
+            && matches!(host_args.browser.as_str(), "all" | "firefox")
+        {
+            let ff_pretty = serde_json::to_string_pretty(&firefox_manifest).unwrap_or_default();
+            if let Err(err) = std::fs::write(&firefox_manifest_path, ff_pretty) {
+                let err_val = serde_json::json!({
+                    "ok": false,
+                    "exit_code": 10,
+                    "error": { "code": "InternalError", "message": err.to_string() }
+                });
+                return (10, serde_json::to_string(&err_val).unwrap_or_default());
+            }
+        }
     }
 
     let payload = if host_args.install {
@@ -836,9 +947,18 @@ fn handle_register_host(
             let abs_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
                 &std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone()),
             );
+            let abs_ff_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&firefox_manifest_path)
+                    .unwrap_or_else(|_| firefox_manifest_path.clone()),
+            );
             let mut results = serde_json::Map::new();
             for (name, subkey) in &win_targets {
-                if let Err(err) = set_native_host_registry_at(subkey, Some(&abs_manifest)) {
+                let target_manifest = if *name == "firefox" {
+                    &abs_ff_manifest
+                } else {
+                    &abs_manifest
+                };
+                if let Err(err) = set_native_host_registry_at(subkey, Some(target_manifest)) {
                     let err_val = serde_json::json!({
                         "ok": false,
                         "exit_code": 10,
@@ -856,6 +976,7 @@ fn handle_register_host(
                 "os": target_os.as_str(),
                 "action": "install",
                 "manifest_path": abs_manifest,
+                "firefox_manifest_path": abs_ff_manifest,
                 "browsers": results,
                 "manifest": primary_manifest,
             })
@@ -1746,6 +1867,102 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 call("sync.remove", serde_json::json!({ "sync_id": sync_id }))
             }
         },
+        Commands::Hf(h) => match &h.action {
+            HfSubcmd::Inspect {
+                repo_or_url,
+                repo_type,
+                rev,
+                endpoint,
+                include,
+                exclude,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "hf.inspect",
+                serde_json::json!({
+                    "repo_or_url": repo_or_url,
+                    "repo_type": repo_type,
+                    "rev": rev,
+                    "endpoint": endpoint,
+                    "include": include,
+                    "exclude": exclude,
+                }),
+                cli.timeout_ms.max(30_000),
+                cli.no_autostart,
+            ),
+            HfSubcmd::Add {
+                repo_or_url,
+                repo_type,
+                rev,
+                endpoint,
+                include,
+                exclude,
+                out_dir,
+                connections,
+                queued,
+                wait,
+                timeout_sec,
+            } => {
+                let (code, val) = call(
+                    "hf.add",
+                    serde_json::json!({
+                        "repo_or_url": repo_or_url,
+                        "repo_type": repo_type,
+                        "rev": rev,
+                        "endpoint": endpoint,
+                        "include": include,
+                        "exclude": exclude,
+                        "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "connections": connections,
+                        "start_now": !queued,
+                    }),
+                );
+                if code != 0 || !wait {
+                    (code, val)
+                } else if let Some(tid) = val
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    wait_for_task(
+                        data_dir,
+                        log_dir,
+                        &tid,
+                        *timeout_sec,
+                        cli.timeout_ms,
+                        cli.no_autostart,
+                    )
+                } else {
+                    (code, val)
+                }
+            }
+            HfSubcmd::Token(t) => match &t.action {
+                HfTokenSubcmd::Set { token, token_stdin } => {
+                    let resolved = if *token_stdin {
+                        use std::io::Read;
+                        let mut buf = String::new();
+                        let _ = std::io::stdin().read_to_string(&mut buf);
+                        buf.trim().to_string()
+                    } else {
+                        token.clone().unwrap_or_default().trim().to_string()
+                    };
+                    if resolved.is_empty() {
+                        (
+                            2,
+                            serde_json::json!({
+                                "ok": false,
+                                "exit_code": 2,
+                                "error": { "code": "InvalidRequest", "message": "Provide --token <val> or pipe token with --token-stdin" }
+                            }),
+                        )
+                    } else {
+                        call("hf.token.set", serde_json::json!({ "token": resolved }))
+                    }
+                }
+                HfTokenSubcmd::Clear => call("hf.token.clear", serde_json::json!({})),
+                HfTokenSubcmd::Status => call("hf.token.status", serde_json::json!({})),
+            },
+        },
         Commands::Ui(u) => match &u.action {
             UiSubcmd::Status => call("ui.status", serde_json::json!({})),
             UiSubcmd::SelectCategory { category } => call(
@@ -1822,6 +2039,15 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             ),
             LanDropSubcmd::Disable => call("lan_drop.disable", serde_json::json!({})),
             LanDropSubcmd::RotateToken => call("lan_drop.rotate_token", serde_json::json!({})),
+        },
+        Commands::Aria2(a) => match &a.action {
+            Aria2Subcmd::Status => call("aria2.status", serde_json::json!({})),
+            Aria2Subcmd::Enable { port, allow_origin } => call(
+                "aria2.enable",
+                serde_json::json!({ "port": port, "allow_origin": allow_origin }),
+            ),
+            Aria2Subcmd::Disable => call("aria2.disable", serde_json::json!({})),
+            Aria2Subcmd::RotateSecret => call("aria2.rotate_secret", serde_json::json!({})),
         },
         Commands::RegisterHost(_) => unreachable!("handled prior to IPC dispatch"),
     }

@@ -161,6 +161,9 @@ fn test_runner_routes_direct_http_to_native_engine_and_logs_redacted_dialogue() 
         ytdlp_cookies_file: None,
         ytdlp_cookies_from_browser: None,
         referer: None,
+        hf_source: None,
+        hf_sub_files: Vec::new(),
+        hf_token: None,
     });
 
     let mut completed_path = None;
@@ -226,6 +229,9 @@ fn test_runner_executes_multiple_native_downloads_concurrently() {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            hf_source: None,
+            hf_sub_files: Vec::new(),
+            hf_token: None,
         });
     }
 

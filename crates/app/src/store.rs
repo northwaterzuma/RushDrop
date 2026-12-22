@@ -28,6 +28,103 @@ fn default_lan_drop_port() -> u16 {
     crate::lan_drop::DEFAULT_LAN_DROP_PORT
 }
 
+fn default_hf_endpoint() -> String {
+    mdm_tools::DEFAULT_HF_ENDPOINT.to_string()
+}
+
+fn default_aria2_rpc_port() -> u16 {
+    6800
+}
+
+fn secret_file_path(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join("secrets").join(name)
+}
+
+fn save_secret_file(data_dir: &Path, name: &str, value: &str) -> Result<(), String> {
+    let path = secret_file_path(data_dir, name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create secrets dir: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    fs::write(&path, value.trim()).map_err(|e| format!("Failed to write secret file: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn load_secret_file(data_dir: &Path, name: &str) -> Option<String> {
+    let path = secret_file_path(data_dir, name);
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn clear_secret_file(data_dir: &Path, name: &str) -> Result<(), String> {
+    let path = secret_file_path(data_dir, name);
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Failed to remove secret file: {}", e))?;
+    }
+    Ok(())
+}
+
+pub fn save_hf_token(data_dir: &Path, token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Hugging Face token must not be empty".to_string());
+    }
+    save_secret_file(data_dir, "hf_token.secret", trimmed)
+}
+
+pub fn load_hf_token(data_dir: &Path) -> Option<String> {
+    load_secret_file(data_dir, "hf_token.secret")
+}
+
+pub fn clear_hf_token(data_dir: &Path) -> Result<(), String> {
+    clear_secret_file(data_dir, "hf_token.secret")
+}
+
+pub fn has_hf_token(data_dir: &Path) -> bool {
+    load_hf_token(data_dir).is_some()
+}
+
+pub fn save_aria2_secret(data_dir: &Path, secret: &str) -> Result<(), String> {
+    let trimmed = secret.trim();
+    if trimmed.len() < 16 {
+        return Err("aria2 RPC secret must be at least 16 characters".to_string());
+    }
+    save_secret_file(data_dir, "aria2_rpc.secret", trimmed)
+}
+
+pub fn load_aria2_secret(data_dir: &Path) -> Option<String> {
+    if let Ok(env_sec) = std::env::var("RUSHDROP_ARIA2_RPC_SECRET") {
+        let trimmed = env_sec.trim().to_string();
+        if trimmed.len() >= 16 {
+            return Some(trimmed);
+        }
+    }
+    load_secret_file(data_dir, "aria2_rpc.secret")
+}
+
+pub fn clear_aria2_secret(data_dir: &Path) -> Result<(), String> {
+    clear_secret_file(data_dir, "aria2_rpc.secret")
+}
+
+pub fn generate_aria2_secret() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    h.update(chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default().to_le_bytes());
+    hex::encode(h.finalize())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub schema_version: u32,
@@ -77,6 +174,18 @@ pub struct PersistedState {
     pub lan_drop_port: u16,
     #[serde(default)]
     pub lan_drop_token: Option<String>,
+    #[serde(default)]
+    pub enable_high_concurrency_cap: bool,
+    #[serde(default = "default_hf_endpoint")]
+    pub hf_endpoint: String,
+    #[serde(default)]
+    pub aria2_rpc_enabled: bool,
+    #[serde(default = "default_aria2_rpc_port")]
+    pub aria2_rpc_port: u16,
+    #[serde(default)]
+    pub aria2_allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub theme_mode: crate::theme::ThemeMode,
 }
 
 impl Default for PersistedState {
@@ -110,6 +219,12 @@ impl Default for PersistedState {
             lan_drop_enabled: false,
             lan_drop_port: default_lan_drop_port(),
             lan_drop_token: None,
+            enable_high_concurrency_cap: false,
+            hf_endpoint: default_hf_endpoint(),
+            aria2_rpc_enabled: false,
+            aria2_rpc_port: default_aria2_rpc_port(),
+            aria2_allowed_origins: Vec::new(),
+            theme_mode: crate::theme::ThemeMode::Light,
         }
     }
 }

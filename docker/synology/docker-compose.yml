@@ -1,0 +1,27 @@
+services:
+  rushdrop:
+    # Supports linux/amd64 and linux/arm64 images published to GHCR or loaded offline.
+    image: ghcr.io/northwaterzuma/rushdrop-nas:latest
+    container_name: rushdrop-synology
+    restart: unless-stopped
+    ports:
+      - "18765:18765" # Mobile LAN Web Drop (HarmonyOS / iOS / Android)
+      - "6800:6800"   # aria2 JSON-RPC 2.0 compatibility endpoint (AriaNg / userscripts)
+    environment:
+      - TZ=Asia/Shanghai
+      - RUSHDROP_NAS_MODE=1
+      - RUSHDROP_LAN_DROP_ENABLED=1
+      - RUSHDROP_LAN_DROP_BIND=0.0.0.0
+      - RUSHDROP_LAN_DROP_PORT=18765
+      - RUSHDROP_LAN_DROP_TOKEN=CHANGE_ME_STRONG_LAN_TOKEN
+      # Default-OFF aria2 RPC: set ENABLED=1 and a >=16 char SECRET to connect AriaNg.
+      - RUSHDROP_ARIA2_RPC_ENABLED=0
+      - RUSHDROP_ARIA2_RPC_BIND=0.0.0.0
+      - RUSHDROP_ARIA2_RPC_PORT=6800
+      - RUSHDROP_ARIA2_RPC_SECRET=CHANGE_ME_AT_LEAST_16_CHARS
+      # Comma-separated exact Origin allowlist (never "*" or "null"), e.g. http://192.168.1.10:8080
+      - RUSHDROP_ARIA2_ALLOWED_ORIGINS=
+    volumes:
+      - /volume1/downloads/rushdrop:/downloads
+      - /volume1/docker/rushdrop/data:/data
+      - /volume1/docker/rushdrop/logs:/logs

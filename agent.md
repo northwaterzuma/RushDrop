@@ -49,11 +49,12 @@
 ## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
 
 ### 1. `task` —— 下载任务全生命周期管理
-- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..32>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
   - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
   - **支持协议与认证**：
     - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
     - `ftp://` / `ftps://`：原生 FTP/FTPS 引擎支持 `EPSV`/`PASV`、`FEAT` 协商、`USER`/`PASS` 脱敏、`MDTM`/`SIZE` + `REST` 断点续传（服务端文件变更时自动从 0 重置 `.part`）。`ftps://host[:990]/...` 使用隐式 TLS，`ftps://host:<非990端口>/...` 使用显式 `AUTH TLS` + `PBSZ 0` + `PROT P` 并拒绝降级明文。
+    - `magnet:?` / `.torrent`：路由至 `bittorrent` 模块（仅 `--features bittorrent` 构建启用，默认构建显式返回 `ToolUnavailable` 退出码 `10`）。
     - `sftp://`：显式拒绝并返回退出码 `2`（`InvalidRequest`）。
 - `task list [--category <cat>] [--state <state>] [--queue <id>] [--search <kw>] [--limit <N>]`
 - `task show <task_id>`：返回快照、速度、`owned_artifact_paths`、错误码与原因（URL 已脱敏）。
@@ -83,8 +84,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
-- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set clipboard_monitor_enabled true` 开关剪贴板链接自动弹框，`config set browser_auto_start_without_dialog false` 控制浏览器点击后弹窗确认或静默直下，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `enable_high_concurrency_cap`, `hf_endpoint`, `theme_mode`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set theme_mode dark` 切换主题为 `light|dark|system` 默认 `light`，`config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set clipboard_monitor_enabled true` 开关剪贴板链接自动弹框，`config set browser_auto_start_without_dialog false` 控制浏览器点击后弹窗确认或静默直下，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。
@@ -134,8 +135,8 @@
 - `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
 
 ### 15. `doctor` & `register-host` —— 诊断与浏览器宿主注册
-- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
-- `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，默认已内置固定扩展 ID `dhijcoaeibjnahlopghmegilfdcebbef` 且 GUI 启动自动注册，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
+- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）、编译特性开关（`compiled_features.bittorrent`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
+- `register-host [--exe <path>] [--extension-id <id>] [--extra-extension-id <csv>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，默认已内置固定 Chromium 扩展 ID `dhijcoaeibjnahlopghmegilfdcebbef` 与 Firefox 扩展 ID `extension@rushdrop.app` 且 GUI 启动自动双清单注册，`--extra-extension-id` 支持逗号分隔附加商店/自定义扩展 ID，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
 
 ### 16. `lan-drop` —— 手机局域网 Web 投递（鸿蒙 / iOS / 安卓）
 - 默认关闭、仅允许局域网/回环/私网 IP、所有 `/api/*` 需 `Bearer` 或 `X-RushDrop-Token` 口令鉴权，且仅开放 `task.add`、`task.list`、`daemon.status` 最小权限。
@@ -143,6 +144,19 @@
 - `lan-drop enable [--port <0..=65535>] [--bind-host <addr>]`：启用局域网投递服务（默认端口 `18765`，首次启用自动生成随机 16 位口令）。
 - `lan-drop disable`：关闭服务并立即释放监听端口。
 - `lan-drop rotate-token`：重新生成访问口令并热重启服务，旧二维码与链接立即失效（`401`）。
+
+### 17. `hf` —— Hugging Face 模型/数据集仓库下载与镜像切换
+- 纯 Rust 调用 Hub Tree API 并复用原生多分段 HTTP 引擎；单仓库仅创建 1 个顶层任务，支持 `hf-mirror.com` 镜像、通配符过滤、LFS SHA-256 强校验与子文件级断点续传；Token 独立存于 `<data_dir>/secrets/hf_token.secret` 且日志强制脱敏 `hf_[REDACTED]`。
+- `hf inspect <repo_or_url> [--repo-type <model|dataset|space>] [--rev <main>] [--endpoint <url>] [--include <glob>...] [--exclude <glob>...]`：列出并过滤仓库文件与总字节数。
+- `hf add <repo_or_url> [--repo-type <model|dataset|space>] [--rev <main>] [--endpoint <url>] [--include <glob>...] [--exclude <glob>...] [--out-dir <dir>] [--connections <1..32>] [--queued] [--wait] [--timeout-sec <N>]`：创建单任务多子文件仓库下载。
+- `hf token <set [--token <val> | --token-stdin] | clear | status>`：管理访问令牌（推荐 `--token-stdin` 避免进入 shell 历史，`status` 仅返回是否已配置）。
+
+### 18. `aria2` —— 默认关闭的 `aria2` JSON-RPC 2.0 兼容服务（对接 AriaNg / 油猴 / 群晖 NAS）
+- 桌面模式强制仅绑定 `127.0.0.1:<port>`，含 Host 防 DNS Rebinding、精确 `Origin` 白名单（禁止 `*` 与 `"null"`）、常量时间 `token:<secret>` 鉴权（含 `system.multicall` 全部子调用，上限 64）；`aria2.remove` / `removeDownloadResult` / `purgeDownloadResult` **仅删记录绝不删盘**。
+- `aria2 status`：查询运行状态、监听端点与白名单 Origins（不回显 Secret）。
+- `aria2 enable [--port <N>] [--allow-origin <origin>...]`：启用兼容服务（默认端口 `6800`，首次启用自动生成 32B 随机 hex Secret）。
+- `aria2 disable`：关闭服务并释放监听端口。
+- `aria2 rotate-secret`：轮换 Secret 并热重启服务。
 
 ---
 

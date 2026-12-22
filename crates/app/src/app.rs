@@ -65,6 +65,12 @@ impl eframe::App for RustCatchDesktopApp {
             crate::fonts::install_chinese_font_with_option(ctx, desired_cjk);
             self.fonts_applied_system_cjk = desired_cjk;
         }
+        let sys_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        if self.applied_theme_mode != Some((self.theme_mode, sys_dark)) {
+            crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+            self.applied_theme_mode = Some((self.theme_mode, sys_dark));
+        }
+        let pal = crate::theme::palette(ctx.style().visuals.dark_mode);
         let mut action: Option<AppAction> = None;
         let _ = self.tick_shutdown_countdown();
         if self.shutdown_countdown.active {
@@ -74,9 +80,9 @@ impl eframe::App for RustCatchDesktopApp {
         egui::TopBottomPanel::top("idm_menu_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(crate::theme::IdmTheme::HEADER_BG)
+                    .fill(pal.header_bg)
                     .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                    .stroke(egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, pal.border)),
             )
             .show(ctx, |ui| {
                 if self.shutdown_countdown.active {
@@ -224,9 +230,9 @@ impl eframe::App for RustCatchDesktopApp {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (q_text, q_color) = if self.queue_running {
-                                ("● 队列运行中", crate::theme::IdmTheme::STATUS_RUNNING)
+                                ("● 队列运行中", pal.status_running)
                             } else {
-                                ("○ 队列已停止", crate::theme::IdmTheme::TEXT_SECONDARY)
+                                ("○ 队列已停止", pal.text_secondary)
                             };
                             ui.colored_label(q_color, q_text);
                         });
@@ -237,9 +243,9 @@ impl eframe::App for RustCatchDesktopApp {
         egui::TopBottomPanel::top("idm_toolbar")
             .frame(
                 egui::Frame::none()
-                    .fill(crate::theme::IdmTheme::PANEL_BG)
+                    .fill(pal.panel_bg)
                     .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-                    .stroke(egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, pal.border)),
             )
             .show(ctx, |ui| {
                 let selected: Vec<TaskSnapshot> = self
@@ -490,6 +496,8 @@ impl RustCatchDesktopApp {
         let reopen = dialog.clone();
         let mut keep_open = true;
         let mut next_dialog: Option<UiDialog> = None;
+        let sys_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        let pal = crate::theme::palette(ctx.style().visuals.dark_mode);
 
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("modal_backdrop"))
@@ -516,6 +524,29 @@ impl RustCatchDesktopApp {
                     .show(ctx, |ui| {
                         ui.label("输入 HTTP/HTTPS 直链或视频页面地址（支持 YouTube watch / shorts / youtu.be）");
                         ui.text_edit_singleline(&mut url);
+                        if mdm_tools::is_huggingface_url(&url) {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("HF 过滤:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pending_hf_include_globs)
+                                        .hint_text("留空下全部，如 *Q4_K_M*.gguf")
+                                        .desired_width(210.0),
+                                );
+                                if ui.small_button("全部").clicked() {
+                                    self.pending_hf_include_globs.clear();
+                                }
+                                if ui.small_button("仅 *.safetensors").clicked() {
+                                    self.pending_hf_include_globs = "*.safetensors".to_string();
+                                }
+                                if ui.small_button("仅 *Q4_K_M*.gguf").clicked() {
+                                    self.pending_hf_include_globs = "*Q4_K_M*.gguf".to_string();
+                                }
+                                if ui.small_button("仅 *.json").clicked() {
+                                    self.pending_hf_include_globs = "*.json".to_string();
+                                }
+                            });
+                        }
                         if !error.is_empty() {
                             ui.colored_label(egui::Color32::from_rgb(200, 40, 40), &error);
                         }
@@ -791,19 +822,31 @@ impl RustCatchDesktopApp {
             }
             UiDialog::Options => {
                 let mut dir_input = self.options_dir_input.clone();
-                let mut max_conn = self.options_max_connections.clamp(1, 16) as u32;
+                let mut high_conc_cap = self.options_enable_high_concurrency_cap;
+                let max_slider_cap = if high_conc_cap { 32 } else { 16 };
+                let mut max_conn = self.options_max_connections.clamp(1, max_slider_cap) as u32;
                 let mut rate_kbs = self.options_rate_limit_kbs.clone();
                 let mut net_mode = self.options_network_mode.clone();
                 let mut proxy_input = self.options_proxy_input.clone();
                 let mut proxy_test_url = self.options_proxy_test_url.clone();
                 let mut cookies_input = self.options_ytdlp_cookies_file.clone();
                 let mut cookies_browser = self.options_ytdlp_cookies_from_browser.clone();
+                let mut hf_endpoint_draft = self.options_hf_endpoint.clone();
+                let mut hf_token_draft = self.options_hf_token_input.clone();
+                let hf_token_configured = self
+                    .state_store
+                    .as_ref()
+                    .is_some_and(|s| crate::store::has_hf_token(s.root_dir()));
+                let mut clear_hf_token_clicked = false;
+                let mut save_hf_token_clicked = false;
                 let synced_cookies_active = self
                     .synced_cookies_path()
                     .is_some_and(|p| p.is_file() && cookies_input.trim() == p.to_string_lossy());
                 let mut clear_synced_cookies_clicked = false;
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
+                let mut theme_mode_draft = self.options_theme_mode;
+                let prev_theme_mode_draft = theme_mode_draft;
                 let mut launch_at_startup = self.options_launch_at_startup;
                 let mut clipboard_monitor = self.options_clipboard_monitor_enabled;
                 let mut browser_auto_start = self.options_browser_auto_start_without_dialog;
@@ -869,7 +912,7 @@ impl RustCatchDesktopApp {
                                                     );
                                                 } else {
                                                     ui.colored_label(
-                                                        crate::theme::IdmTheme::TEXT_SECONDARY,
+                                                        pal.text_secondary,
                                                         "ℹ 目录不存在，保存时将自动创建",
                                                     );
                                                 }
@@ -878,7 +921,17 @@ impl RustCatchDesktopApp {
                                         ui.end_row();
 
                                         ui.label("默认单任务最大连接数");
-                                        ui.add(egui::Slider::new(&mut max_conn, 1..=16));
+                                        ui.vertical(|ui| {
+                                            let upper = if high_conc_cap { 32 } else { 16 };
+                                            if max_conn > upper {
+                                                max_conn = upper;
+                                            }
+                                            ui.add(egui::Slider::new(&mut max_conn, 1..=upper));
+                                            ui.checkbox(
+                                                &mut high_conc_cap,
+                                                "启用高级高并发上限 (17–32，按实测吞吐自动爬坡，遇 429/503 自动降档)",
+                                            );
+                                        });
                                         ui.end_row();
 
                                         ui.label("全局限速 (KB/s)");
@@ -1003,6 +1056,24 @@ impl RustCatchDesktopApp {
                                             ui.weak("提示：Windows Chrome/Edge 127+ 受应用绑定加密限制，直接读取常失败；建议优先使用扩展一键同步");
                                         });
                                         ui.end_row();
+                                        ui.label("主题模式");
+                                        egui::ComboBox::from_id_salt("options_theme_mode_combo")
+                                            .selected_text(theme_mode_draft.label())
+                                            .width(220.0)
+                                            .show_ui(ui, |ui| {
+                                                for mode in [
+                                                    crate::theme::ThemeMode::Light,
+                                                    crate::theme::ThemeMode::Dark,
+                                                    crate::theme::ThemeMode::System,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut theme_mode_draft,
+                                                        mode,
+                                                        mode.label(),
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
                                     });
 
                                 ui.add_space(6.0);
@@ -1024,6 +1095,95 @@ impl RustCatchDesktopApp {
                                     &mut browser_auto_start,
                                     "浏览器点击浮动条/拦截下载时静默直接开始（不弹出确认框）",
                                 );
+                                ui.separator();
+                                egui::CollapsingHeader::new("AI 模型源 (Hugging Face)")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("镜像源:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut hf_endpoint_draft)
+                                                    .desired_width(260.0),
+                                            );
+                                            if ui.button("官方").clicked() {
+                                                hf_endpoint_draft =
+                                                    mdm_tools::DEFAULT_HF_ENDPOINT.to_string();
+                                            }
+                                            if ui.button("hf-mirror").clicked() {
+                                                hf_endpoint_draft =
+                                                    mdm_tools::HF_MIRROR_ENDPOINT.to_string();
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(if hf_token_configured {
+                                                "HF Token: 已配置"
+                                            } else {
+                                                "HF Token: 未配置"
+                                            });
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut hf_token_draft)
+                                                    .password(true)
+                                                    .hint_text("hf_... (仅存于 secrets/，不进日志)")
+                                                    .desired_width(240.0),
+                                            );
+                                            if ui.button("保存 Token").clicked() {
+                                                save_hf_token_clicked = true;
+                                            }
+                                            if hf_token_configured && ui.button("清除").clicked() {
+                                                clear_hf_token_clicked = true;
+                                            }
+                                        });
+                                    });
+                                ui.separator();
+                                egui::CollapsingHeader::new("aria2 RPC 兼容服务 (AriaNg / 油猴 / NAS)")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        let mut rpc_enabled = self.aria2_rpc_enabled;
+                                        let mut port_str = self.aria2_rpc_port.to_string();
+                                        let mut origins_csv = self.aria2_allowed_origins.join(", ");
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut rpc_enabled, "启用 (默认关闭，仅监听 127.0.0.1)");
+                                            ui.label("端口:");
+                                            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(64.0));
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Origin 白名单:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut origins_csv)
+                                                    .hint_text("逗号分隔精确 Origin，禁止 *")
+                                                    .desired_width(300.0),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("应用 aria2 RPC 设置").clicked() {
+                                                let port = port_str.trim().parse::<u16>().unwrap_or(self.aria2_rpc_port);
+                                                let list: Vec<String> = origins_csv
+                                                    .split(',')
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .collect();
+                                                if let Err(err) = self.apply_aria2_rpc_state(rpc_enabled, port, Some(list)) {
+                                                    self.status_message = format!("aria2 RPC 启动失败: {}", err);
+                                                }
+                                            }
+                                            if ui.button("轮换 Secret").clicked() {
+                                                match self.rotate_aria2_rpc_secret() {
+                                                    Ok(sec) => {
+                                                        ui.ctx().copy_text(sec);
+                                                        self.status_message = "aria2 RPC Secret 已轮换并复制到剪贴板".to_string();
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_message = format!("轮换失败: {}", err);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        ui.weak(format!(
+                                            "AriaNg 地址: http://127.0.0.1:{}/jsonrpc（必须填写 Secret Token）",
+                                            self.aria2_rpc_port
+                                        ));
+                                    });
                                 ui.separator();
                                 egui::CollapsingHeader::new("分类扩展名规则 (逗号分隔)")
                                     .default_open(false)
@@ -1102,7 +1262,7 @@ impl RustCatchDesktopApp {
                                 let save_btn = egui::Button::new(
                                     egui::RichText::new("保存并应用").color(egui::Color32::WHITE),
                                 )
-                                .fill(crate::theme::IdmTheme::ACCENT_BLUE);
+                                .fill(pal.accent_blue);
                                 if ui.add(save_btn).clicked() {
                                     save = true;
                                 }
@@ -1111,16 +1271,26 @@ impl RustCatchDesktopApp {
                     });
 
                 self.options_dir_input = dir_input;
-                self.options_max_connections = (max_conn as u8).clamp(1, 16);
+                self.options_enable_high_concurrency_cap = high_conc_cap;
+                let eff_cap: u8 = if high_conc_cap { 32 } else { 16 };
+                self.options_max_connections = (max_conn as u8).clamp(1, eff_cap);
                 self.options_rate_limit_kbs = rate_kbs;
                 self.options_network_mode = net_mode.clone();
                 self.options_proxy_input = proxy_input.clone();
                 self.options_proxy_test_url = proxy_test_url.clone();
                 self.options_ytdlp_cookies_file = cookies_input;
                 self.options_ytdlp_cookies_from_browser = cookies_browser;
+                self.options_hf_endpoint = hf_endpoint_draft;
+                self.options_hf_token_input = hf_token_draft;
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
+                self.options_theme_mode = theme_mode_draft;
+                if theme_mode_draft != prev_theme_mode_draft {
+                    self.theme_mode = theme_mode_draft;
+                    crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+                    self.applied_theme_mode = Some((self.theme_mode, sys_dark));
+                }
                 self.options_clipboard_monitor_enabled = clipboard_monitor;
                 self.options_browser_auto_start_without_dialog = browser_auto_start;
                 self.options_notify_desktop = notify_desktop;
@@ -1166,7 +1336,30 @@ impl RustCatchDesktopApp {
                 if clear_synced_cookies_clicked {
                     let _ = self.clear_synced_cookies();
                 }
+                if save_hf_token_clicked {
+                    if let Some(ref store) = self.state_store
+                        && !self.options_hf_token_input.trim().is_empty()
+                    {
+                        let _ = crate::store::save_hf_token(
+                            store.root_dir(),
+                            &self.options_hf_token_input,
+                        );
+                        self.options_hf_token_input.clear();
+                    }
+                }
+                if clear_hf_token_clicked {
+                    if let Some(ref store) = self.state_store {
+                        let _ = crate::store::clear_hf_token(store.root_dir());
+                    }
+                }
                 if save {
+                    self.theme_mode = self.options_theme_mode;
+                    crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+                    self.applied_theme_mode = Some((self.theme_mode, sys_dark));
+                    if let Ok(ep) = mdm_tools::validate_hf_endpoint(&self.options_hf_endpoint) {
+                        self.hf_endpoint = ep.clone();
+                        self.options_hf_endpoint = ep;
+                    }
                     let parsed_kbs = self
                         .options_rate_limit_kbs
                         .trim()
@@ -1175,6 +1368,7 @@ impl RustCatchDesktopApp {
                     let bps = parsed_kbs.saturating_mul(1024);
                     let dir = Some(self.options_dir_input.clone());
                     let max_c = self.options_max_connections;
+                    self.enable_high_concurrency_cap = self.options_enable_high_concurrency_cap;
                     let mode = self.options_network_mode.clone();
                     let proxy = Some(self.options_proxy_input.clone());
                     self.apply_category_rules_draft();
@@ -1773,7 +1967,7 @@ impl RustCatchDesktopApp {
                                 );
                             } else {
                                 ui.colored_label(
-                                    crate::theme::IdmTheme::TEXT_SECONDARY,
+                                    pal.text_secondary,
                                     "○ 已关闭（默认关闭，按需开启）",
                                 );
                             }
@@ -1816,7 +2010,7 @@ impl RustCatchDesktopApp {
                                     painter.rect_stroke(
                                         rect,
                                         4.0,
-                                        egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER),
+                                        egui::Stroke::new(1.0, pal.border),
                                     );
                                     for r in 0..w {
                                         for c in 0..w {

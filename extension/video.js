@@ -26,6 +26,86 @@
   let cachedFormats = null;
   let probeStatusText = "";
   let probeSeq = 0;
+  let triggerMode = "always"; // "always" | "hover"
+
+  function applyTriggerMode(mode) {
+    triggerMode = mode === "hover" ? "hover" : "always";
+    for (const [targetEl, rec] of barRecords.entries()) {
+      if (triggerMode === "always") {
+        cancelHoverHide(rec);
+        rec.barEl.style.opacity = "1";
+        rec.barEl.style.pointerEvents = "auto";
+      } else if (!rec.hovering && activeBarRecord !== rec) {
+        rec.barEl.style.opacity = "0";
+        rec.barEl.style.pointerEvents = "none";
+      }
+      void targetEl;
+    }
+    updateFloatingBars();
+  }
+
+  try {
+    if (chrome && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get({ floatingBarTriggerMode: "always" }, (res) => {
+        if (res && res.floatingBarTriggerMode) {
+          applyTriggerMode(res.floatingBarTriggerMode);
+        }
+      });
+    }
+    if (chrome && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes.floatingBarTriggerMode) {
+          applyTriggerMode(changes.floatingBarTriggerMode.newValue);
+        }
+      });
+    }
+  } catch (_) {}
+
+  function cancelHoverHide(rec) {
+    if (rec && rec.hoverHideTimer) {
+      clearTimeout(rec.hoverHideTimer);
+      rec.hoverHideTimer = null;
+    }
+  }
+
+  function scheduleHoverHide(rec) {
+    if (triggerMode !== "hover") return;
+    cancelHoverHide(rec);
+    rec.hoverHideTimer = setTimeout(() => {
+      if (triggerMode !== "hover" || rec.hovering || (menuOpen && activeBarRecord === rec)) {
+        return;
+      }
+      rec.barEl.style.opacity = "0";
+      rec.barEl.style.pointerEvents = "none";
+    }, 800);
+  }
+
+  function revealOnHover(rec) {
+    rec.hovering = true;
+    cancelHoverHide(rec);
+    rec.barEl.style.opacity = "1";
+    rec.barEl.style.pointerEvents = "auto";
+  }
+
+  function attachHoverListeners(targetEl, rec) {
+    if (rec.hoverBound) return;
+    rec.hoverBound = true;
+    const onEnter = () => revealOnHover(rec);
+    const onLeave = () => {
+      rec.hovering = false;
+      scheduleHoverHide(rec);
+    };
+    targetEl.addEventListener("mouseenter", onEnter);
+    targetEl.addEventListener("mouseleave", onLeave);
+    rec.barEl.addEventListener("mouseenter", onEnter);
+    rec.barEl.addEventListener("mouseleave", onLeave);
+    rec.cleanupHover = () => {
+      targetEl.removeEventListener("mouseenter", onEnter);
+      targetEl.removeEventListener("mouseleave", onLeave);
+      rec.barEl.removeEventListener("mouseenter", onEnter);
+      rec.barEl.removeEventListener("mouseleave", onLeave);
+    };
+  }
 
   const CANDIDATE_SELECTORS =
     "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
@@ -299,6 +379,10 @@
     if (activeBarRecord === rec) {
       closeMenu();
     }
+    cancelHoverHide(rec);
+    if (typeof rec.cleanupHover === "function") {
+      rec.cleanupHover();
+    }
     if (rec.statusResetTimer) {
       clearTimeout(rec.statusResetTimer);
       rec.statusResetTimer = null;
@@ -341,7 +425,9 @@
       borderRadius: "4px",
       boxShadow: "0 2px 10px rgba(0, 0, 0, 0.28)",
       fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
-      pointerEvents: "auto",
+      pointerEvents: triggerMode === "hover" ? "none" : "auto",
+      opacity: triggerMode === "hover" ? "0" : "1",
+      transition: "opacity 160ms ease",
       userSelect: "none"
     });
 
@@ -377,7 +463,18 @@
       cursor: "pointer"
     });
 
-    rec = { barEl, dlBtn, statusResetTimer: null, compact, rect: null };
+    rec = {
+      barEl,
+      dlBtn,
+      statusResetTimer: null,
+      hoverHideTimer: null,
+      hovering: false,
+      hoverBound: false,
+      cleanupHover: null,
+      compact,
+      rect: null
+    };
+    attachHoverListeners(targetEl, rec);
 
     closeBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
@@ -600,7 +697,13 @@
       const barWidth = compact ? 136 : 188;
       const barHeight = 28;
       const minTop = isWeiboHost() && rect.top < 64 && rect.bottom > 116 ? 64 : 8;
-      const top = Math.max(minTop, Math.min(rect.top + 8, vh - 40));
+      // 避开播放器底部 56px 原生控制栏热区，绝不遮挡进度条与全屏按钮。
+      const bottomSafeLimit =
+        rect.height >= 120
+          ? Math.min(vh - barHeight - 8, rect.bottom - 56 - barHeight)
+          : vh - barHeight - 8;
+      const maxTop = Math.max(minTop, bottomSafeLimit);
+      const top = Math.max(minTop, Math.min(rect.top + 8, maxTop));
       const left = Math.max(8, Math.min(rect.right - barWidth - 8, vw - barWidth - 8));
       const candidateBox = { left, top, right: left + barWidth, bottom: top + barHeight };
       if (placedRects.some((r) => rectsOverlap(r, candidateBox))) {
@@ -613,6 +716,13 @@
       rec.barEl.style.top = `${Math.round(top)}px`;
       rec.barEl.style.left = `${Math.round(left)}px`;
       rec.barEl.style.display = "inline-flex";
+      if (triggerMode === "always" || rec.hovering || (menuOpen && activeBarRecord === rec)) {
+        rec.barEl.style.opacity = "1";
+        rec.barEl.style.pointerEvents = "auto";
+      } else {
+        rec.barEl.style.opacity = "0";
+        rec.barEl.style.pointerEvents = "none";
+      }
       rec.rect = candidateBox;
     }
 

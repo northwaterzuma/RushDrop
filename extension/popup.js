@@ -3,6 +3,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const installEl = document.getElementById("install-cmd");
   const listEl = document.getElementById("candidate-list");
   const toggleEl = document.getElementById("toggle-intercept");
+  const barModeEl = document.getElementById("select-bar-mode");
   const msgEl = document.getElementById("action-msg");
   const pageBtn = document.getElementById("btn-download-page");
   const syncCookiesBtn = document.getElementById("btn-sync-cookies");
@@ -14,21 +15,45 @@ document.addEventListener("DOMContentLoaded", async () => {
     activeTab = tabs[0] || null;
   } catch (_) {}
 
+  function compareSemver(a, b) {
+    const pa = String(a || "0").split(".").map((x) => parseInt(x, 10) || 0);
+    const pb = String(b || "0").split(".").map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const va = pa[i] || 0;
+      const vb = pb[i] || 0;
+      if (va !== vb) return va < vb ? -1 : 1;
+    }
+    return 0;
+  }
+
   async function refreshState() {
     chrome.runtime.sendMessage(
       { type: "get_tab_state", tabId: activeTab ? activeTab.id : null },
       (state) => {
         if (!state) return;
         toggleEl.checked = Boolean(state.autoInterceptEnabled);
+        const outdated =
+          (state.minExtensionVersion &&
+            compareSemver(state.extensionVersion || "0.0.0", state.minExtensionVersion) < 0) ||
+          /UnsupportedVersion/i.test(String(state.lastError || ""));
         if (state.connected) {
-          statusEl.textContent = "Native Host 已连接 (com.rushdrop.bridge)";
-          statusEl.className = "status-ok";
-          installEl.style.display = "none";
+          statusEl.textContent = outdated
+            ? `已连接，但扩展版本过旧 (${state.extensionVersion} < ${state.minExtensionVersion})：请前往扩展商店更新或重新加载便携扩展`
+            : "Native Host 已连接 (com.rushdrop.bridge)";
+          statusEl.className = outdated ? "status-err" : "status-ok";
+          installEl.style.display = outdated ? "block" : "none";
+          if (outdated) {
+            installEl.textContent = "更新方式：Chrome Web Store / Edge Add-ons / Firefox AMO 或重新加载 extension/ 目录";
+          }
         } else {
-          statusEl.textContent = `未连接: ${state.lastError || "请注册宿主并启动 RushDrop"}`;
+          statusEl.textContent = outdated
+            ? `扩展版本过旧或协议不匹配：${state.lastError || "请更新扩展"}`
+            : `未连接: ${state.lastError || "请注册宿主并启动 RushDrop"}`;
           statusEl.className = "status-err";
           installEl.style.display = "block";
-          installEl.textContent = `rushdrop-cli register-host --extension-id ${state.extensionId} --install`;
+          installEl.textContent = outdated
+            ? "更新方式：Chrome Web Store / Edge Add-ons / Firefox AMO 或重新加载 extension/ 目录"
+            : `rushdrop-cli register-host --extension-id ${state.extensionId} --install`;
         }
 
         const cands = state.candidates || [];
@@ -95,11 +120,24 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   if (syncCookiesBtn) {
-    syncCookiesBtn.addEventListener("click", () => {
+    syncCookiesBtn.addEventListener("click", async () => {
       if (!activeTab || !activeTab.url) {
         msgEl.textContent = "未获取到当前标签页地址";
         msgEl.className = "status-err";
         return;
+      }
+      if (chrome.permissions && chrome.permissions.contains && chrome.permissions.request) {
+        try {
+          const granted = await chrome.permissions.contains({ permissions: ["cookies"] });
+          if (!granted) {
+            const ok = await chrome.permissions.request({ permissions: ["cookies"] });
+            if (!ok) {
+              msgEl.className = "status-err";
+              msgEl.textContent = "已取消 Cookies 授权，无法同步站点登录态";
+              return;
+            }
+          }
+        } catch (_) {}
       }
       let settled = false;
       syncCookiesBtn.disabled = true;
@@ -130,6 +168,25 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         }
       );
+    });
+  }
+
+  if (barModeEl && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get({ floatingBarTriggerMode: "always" }, (res) => {
+      if (res && res.floatingBarTriggerMode === "hover") {
+        barModeEl.value = "hover";
+      } else {
+        barModeEl.value = "always";
+      }
+    });
+    barModeEl.addEventListener("change", () => {
+      const mode = barModeEl.value === "hover" ? "hover" : "always";
+      chrome.storage.local.set({ floatingBarTriggerMode: mode });
+      msgEl.className = "";
+      msgEl.textContent =
+        mode === "hover"
+          ? "视频浮动条已设为仅悬停时显示"
+          : "视频浮动条已设为始终显示";
     });
   }
 

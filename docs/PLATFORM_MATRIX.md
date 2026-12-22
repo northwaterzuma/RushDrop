@@ -31,3 +31,11 @@
 - `nmh_backend`：`windows_hkcu_native_messaging_hosts` / `macos_application_support_json` / `linux_xdg_config_and_mozilla_json`
 - `tray_backend` & `tray_supported`：仅 Windows 返回 `win32_shell_notify_icon` 与 `true`；macOS/Linux 如实返回 `unimplemented_non_windows` 与 `false`
 - `open_reveal_backend` / `process_tree_backend` / `credential_redaction` / `cjk_font_bundled`
+
+---
+
+## 3. NAS Docker 多架构说明（fnOS / 群晖 DSM 7）
+
+- **目标架构**：`linux/amd64` 与 `linux/arm64`（通过 `docker buildx build --platform linux/amd64,linux/arm64 -f docker/Dockerfile.nas` 构建，或直接导入 Release 离线镜像包）。
+- **群晖 DSM 7 Container Manager + AriaNg 对接**：使用 [docker/synology/docker-compose.yml](file:///docker/synology/docker-compose.yml)，按需开启 `RUSHDROP_ARIA2_RPC_ENABLED=1` 并设置 `>= 16` 字符的 `RUSHDROP_ARIA2_RPC_SECRET` 与精确 `RUSHDROP_ARIA2_ALLOWED_ORIGINS`。
+- **安全边界**：禁止关闭 Secret 鉴权或使用 `*` 通配 CORS；`aria2.remove` / `removeDownloadResult` 仅删记录不删磁盘文件。

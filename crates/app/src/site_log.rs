@@ -182,7 +182,44 @@ impl LogRedactor {
         }
         result.push_str(rest);
         current = result;
+
+        // Redact Hugging Face tokens (`hf_<20+ alnum>`) and aria2 RPC `token:<secret>` occurrences.
+        current = Self::redact_prefixed_token(&current, "hf_", 20, "hf_[REDACTED]", true);
+        current = Self::redact_prefixed_token(&current, "token:", 1, "token:REDACTED", false);
         current
+    }
+
+    fn redact_prefixed_token(
+        input: &str,
+        prefix: &str,
+        min_body_len: usize,
+        replacement: &str,
+        strict_alnum: bool,
+    ) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(pos) = rest.find(prefix) {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + prefix.len()..];
+            let end = after
+                .find(|c: char| {
+                    if strict_alnum {
+                        !c.is_ascii_alphanumeric() && c != '_'
+                    } else {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']')
+                    }
+                })
+                .unwrap_or(after.len());
+            if end >= min_body_len {
+                out.push_str(replacement);
+                rest = &after[end..];
+            } else {
+                out.push_str(prefix);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     fn redact_urls_in_text(line: &str) -> String {

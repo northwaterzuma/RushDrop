@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bittorrent = ["mdm-app/bittorrent"]
+
 [[bin]]
 name = "rushdrop-cli"
 path = "src/main.rs"

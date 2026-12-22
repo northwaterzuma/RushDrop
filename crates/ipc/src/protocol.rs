@@ -117,6 +117,26 @@ pub enum SourceSpec {
         #[serde(default)]
         candidate_id: String,
     },
+    HuggingFace {
+        repo_id: String,
+        #[serde(default = "default_hf_repo_type")]
+        repo_type: String,
+        #[serde(default = "default_hf_revision")]
+        revision: String,
+        endpoint: String,
+        #[serde(default)]
+        include_globs: Vec<String>,
+        #[serde(default)]
+        exclude_globs: Vec<String>,
+    },
+}
+
+fn default_hf_repo_type() -> String {
+    "model".to_string()
+}
+
+fn default_hf_revision() -> String {
+    "main".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -107,6 +107,8 @@ pub enum Commands {
     Grabber(GrabberCmd),
     /// Manage periodic synchronization subscriptions
     Sync(SyncCmd),
+    /// Inspect or download Hugging Face model/dataset/space repositories
+    Hf(HfCmd),
     /// Control and inspect live GUI state
     Ui(UiCmd),
     /// Query redacted site-dialogue logs and run retention cleanup
@@ -471,6 +473,77 @@ pub enum SyncSubcmd {
     },
     /// Remove a periodic sync subscription (preserves local file)
     Remove { sync_id: String },
+}
+
+#[derive(Debug, Args)]
+pub struct HfCmd {
+    #[command(subcommand)]
+    pub action: HfSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HfSubcmd {
+    /// List and filter files in a Hugging Face repository via Tree API
+    Inspect {
+        repo_or_url: String,
+        #[arg(long, value_parser = ["model", "dataset", "space"])]
+        repo_type: Option<String>,
+        #[arg(long, default_value = "main")]
+        rev: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        include: Vec<String>,
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
+    /// Queue and download a Hugging Face repository as a single task with sub-files
+    Add {
+        repo_or_url: String,
+        #[arg(long, value_parser = ["model", "dataset", "space"])]
+        repo_type: Option<String>,
+        #[arg(long, default_value = "main")]
+        rev: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        include: Vec<String>,
+        #[arg(long)]
+        exclude: Vec<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        connections: Option<u8>,
+        #[arg(long)]
+        queued: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        timeout_sec: u64,
+    },
+    /// Manage Hugging Face access token stored outside state/logs
+    Token(HfTokenCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct HfTokenCmd {
+    #[command(subcommand)]
+    pub action: HfTokenSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HfTokenSubcmd {
+    /// Store Hugging Face token (prefer --token-stdin to avoid shell history)
+    Set {
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Remove stored Hugging Face token
+    Clear,
+    /// Show whether a Hugging Face token is configured (never prints token)
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -1768,6 +1841,102 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             SyncSubcmd::Remove { sync_id } => {
                 call("sync.remove", serde_json::json!({ "sync_id": sync_id }))
             }
+        },
+        Commands::Hf(h) => match &h.action {
+            HfSubcmd::Inspect {
+                repo_or_url,
+                repo_type,
+                rev,
+                endpoint,
+                include,
+                exclude,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "hf.inspect",
+                serde_json::json!({
+                    "repo_or_url": repo_or_url,
+                    "repo_type": repo_type,
+                    "rev": rev,
+                    "endpoint": endpoint,
+                    "include": include,
+                    "exclude": exclude,
+                }),
+                cli.timeout_ms.max(30_000),
+                cli.no_autostart,
+            ),
+            HfSubcmd::Add {
+                repo_or_url,
+                repo_type,
+                rev,
+                endpoint,
+                include,
+                exclude,
+                out_dir,
+                connections,
+                queued,
+                wait,
+                timeout_sec,
+            } => {
+                let (code, val) = call(
+                    "hf.add",
+                    serde_json::json!({
+                        "repo_or_url": repo_or_url,
+                        "repo_type": repo_type,
+                        "rev": rev,
+                        "endpoint": endpoint,
+                        "include": include,
+                        "exclude": exclude,
+                        "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "connections": connections,
+                        "start_now": !queued,
+                    }),
+                );
+                if code != 0 || !wait {
+                    (code, val)
+                } else if let Some(tid) = val
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    wait_for_task(
+                        data_dir,
+                        log_dir,
+                        &tid,
+                        *timeout_sec,
+                        cli.timeout_ms,
+                        cli.no_autostart,
+                    )
+                } else {
+                    (code, val)
+                }
+            }
+            HfSubcmd::Token(t) => match &t.action {
+                HfTokenSubcmd::Set { token, token_stdin } => {
+                    let resolved = if *token_stdin {
+                        use std::io::Read;
+                        let mut buf = String::new();
+                        let _ = std::io::stdin().read_to_string(&mut buf);
+                        buf.trim().to_string()
+                    } else {
+                        token.clone().unwrap_or_default().trim().to_string()
+                    };
+                    if resolved.is_empty() {
+                        (
+                            2,
+                            serde_json::json!({
+                                "ok": false,
+                                "exit_code": 2,
+                                "error": { "code": "InvalidRequest", "message": "Provide --token <val> or pipe token with --token-stdin" }
+                            }),
+                        )
+                    } else {
+                        call("hf.token.set", serde_json::json!({ "token": resolved }))
+                    }
+                }
+                HfTokenSubcmd::Clear => call("hf.token.clear", serde_json::json!({})),
+                HfTokenSubcmd::Status => call("hf.token.status", serde_json::json!({})),
+            },
         },
         Commands::Ui(u) => match &u.action {
             UiSubcmd::Status => call("ui.status", serde_json::json!({})),

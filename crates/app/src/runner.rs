@@ -4,6 +4,7 @@
 //! Both engines share `SharedRateLimiter`, bounded concurrency, process-tree cancellation,
 //! and full redacted JSONL logging into `logs/site-dialogue/`.
 
+use crate::model::{HfSourceMeta, HfSubFileRecord};
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_engine::{
@@ -40,10 +41,11 @@ pub enum DownloadEngineMode {
     NativeHttp,
     NativeFtp,
     YtDlp,
+    HuggingFace,
 }
 
 /// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, `ftp`/`ftps` to `native_ftp`,
-/// and ordinary direct HTTP/HTTPS links to `native_http`.
+/// Hugging Face URLs/`hf://` to `huggingface`, and ordinary direct HTTP/HTTPS links to `native_http`.
 pub fn select_download_engine(
     raw_url: &str,
     media_intent: Option<&MediaIntent>,
@@ -53,7 +55,11 @@ pub fn select_download_engine(
         DownloadEngineMode::NativeHttp => return "native_http",
         DownloadEngineMode::NativeFtp => return "native_ftp",
         DownloadEngineMode::YtDlp => return "ytdlp",
+        DownloadEngineMode::HuggingFace => return "huggingface",
         DownloadEngineMode::Auto => {}
+    }
+    if mdm_tools::is_huggingface_url(raw_url) {
+        return "huggingface";
     }
     if media_intent.is_some() {
         return "ytdlp";
@@ -121,6 +127,9 @@ pub struct StartRequest {
     pub ytdlp_cookies_file: Option<String>,
     pub ytdlp_cookies_from_browser: Option<String>,
     pub referer: Option<String>,
+    pub hf_source: Option<HfSourceMeta>,
+    pub hf_sub_files: Vec<HfSubFileRecord>,
+    pub hf_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +144,13 @@ pub enum WorkerEvent {
         bytes: u64,
         total_bytes: Option<u64>,
         speed_bps: u64,
+    },
+    HfSubFilesUpdated {
+        task_id: String,
+        attempt_id: String,
+        sub_files: Vec<HfSubFileRecord>,
+        total_bytes: u64,
+        completed_paths: Vec<String>,
     },
     Completed {
         task_id: String,
@@ -1617,6 +1633,317 @@ enum RunOnceOutcome {
     Cancelled,
 }
 
+fn handle_huggingface_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let target = if let Some(ref meta) = request.hf_source {
+        mdm_tools::HfTarget {
+            repo_id: meta.repo_id.clone(),
+            repo_type: mdm_tools::HfRepoType::parse_str(&meta.repo_type),
+            revision: meta.revision.clone(),
+            endpoint: meta.endpoint.clone(),
+            subpath: None,
+            single_file: false,
+        }
+    } else if let Some(t) =
+        mdm_tools::parse_hf_target(&request.page_url, mdm_tools::DEFAULT_HF_ENDPOINT)
+    {
+        t
+    } else {
+        fail(
+            event_tx,
+            &request.task_id,
+            &request.attempt_id,
+            ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!("Invalid Hugging Face target: {}", request.page_url),
+                retryable: false,
+                retry_after_ms: None,
+            },
+        );
+        return;
+    };
+
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &format!("{}/{}", target.endpoint.trim_end_matches('/'), target.repo_id),
+        "huggingface",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Starting Hugging Face multi-file download".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let root = install_root();
+    let base_out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let safe_repo_dir_name = target.repo_id.replace(['/', '\\', ':'], "__");
+    let repo_dir = base_out_dir.join(&safe_repo_dir_name);
+    if let Err(e) = std::fs::create_dir_all(&repo_dir) {
+        fail(
+            event_tx,
+            &request.task_id,
+            &request.attempt_id,
+            ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to create HF repo directory: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            },
+        );
+        return;
+    }
+
+    let mut sub_files = request.hf_sub_files.clone();
+    if sub_files.is_empty() {
+        log(
+            event_tx,
+            &request.task_id,
+            format!(
+                "正在解析 Hugging Face 仓库文件列表: {}@{} ({})",
+                target.repo_id, target.revision, target.endpoint
+            ),
+        );
+        let fetched = tokio_rt.block_on(mdm_tools::fetch_hf_repo_files(
+            &target,
+            request.hf_token.as_deref(),
+            &request.network_mode,
+            request.proxy_url.as_deref(),
+        ));
+        let remote_files = match fetched {
+            Ok(list) => list,
+            Err(err) => {
+                dialogue.finish("failed", Some(&format!("{:?}", err.code)), Some(&err.message));
+                log(event_tx, &request.task_id, format!("{:?}: {}", err.code, err.message));
+                fail(event_tx, &request.task_id, &request.attempt_id, err);
+                return;
+            }
+        };
+        let (inc, exc) = request
+            .hf_source
+            .as_ref()
+            .map(|m| (m.include_globs.as_slice(), m.exclude_globs.as_slice()))
+            .unwrap_or((&[], &[]));
+        let filtered = mdm_tools::filter_hf_files(remote_files, inc, exc);
+        if filtered.is_empty() {
+            let err = ErrorDetail {
+                code: ErrorCode::NotFound,
+                message: "Hugging Face 仓库中未匹配到符合过滤条件的文件".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("NotFound"), Some(&err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+            return;
+        }
+        sub_files = filtered
+            .into_iter()
+            .map(|f| HfSubFileRecord {
+                rel_path: f.path,
+                size_bytes: f.size_bytes,
+                lfs_sha256: f.lfs_sha256,
+                completed: false,
+            })
+            .collect();
+        let total_bytes: u64 = sub_files.iter().map(|s| s.size_bytes).sum();
+        let _ = event_tx.send(WorkerEvent::HfSubFilesUpdated {
+            task_id: request.task_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            sub_files: sub_files.clone(),
+            total_bytes,
+            completed_paths: Vec::new(),
+        });
+    }
+
+    let total_bytes: u64 = sub_files.iter().map(|s| s.size_bytes).sum();
+    let mut completed_bytes = 0u64;
+    let mut completed_paths: Vec<String> = Vec::new();
+
+    for idx in 0..sub_files.len() {
+        if cancel_flag.load(Ordering::Acquire) {
+            dialogue.finish("cancelled", Some("Cancelled"), Some("Paused between HF sub-files"));
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+            return;
+        }
+
+        if let Err(err) = mdm_tools::validate_hf_rel_path(&sub_files[idx].rel_path) {
+            dialogue.finish("failed", Some("InvalidRequest"), Some(&err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+            return;
+        }
+        let rel = sub_files[idx].rel_path.clone();
+        let expected_size = sub_files[idx].size_bytes;
+        let dest_path = repo_dir.join(&rel);
+        if sub_files[idx].completed
+            && dest_path.is_file()
+            && dest_path.metadata().ok().map(|m| m.len()) == Some(expected_size)
+        {
+            completed_bytes = completed_bytes.saturating_add(expected_size);
+            completed_paths.push(dest_path.to_string_lossy().to_string());
+            continue;
+        }
+
+        let sub_out_dir = dest_path.parent().unwrap_or(&repo_dir).to_path_buf();
+        if let Err(e) = std::fs::create_dir_all(&sub_out_dir) {
+            let err = ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to create sub-directory {}: {}", sub_out_dir.display(), e),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("DiskFull"), Some(&err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+            return;
+        }
+        let sub_filename = dest_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string());
+        let download_url = mdm_tools::build_hf_resolve_url(
+            &target.endpoint,
+            target.repo_type,
+            &target.repo_id,
+            &target.revision,
+            &rel,
+        );
+        let mut cfg = TransferConfig::new(
+            format!("{}-sub-{}", request.task_id, idx),
+            download_url,
+            sub_out_dir,
+            sub_filename,
+        );
+        cfg.max_connections = request.max_connections;
+        cfg.network_mode = request.network_mode.clone();
+        cfg.proxy_url = request.proxy_url.clone();
+        cfg.expected_sha256 = sub_files[idx].lfs_sha256.clone();
+        cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
+        if let Some(tok) = request
+            .hf_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.extra_headers
+                .insert("Authorization".to_string(), format!("Bearer {}", tok));
+        }
+
+        let prog_tx = event_tx.clone();
+        let prog_task_id = request.task_id.clone();
+        let prog_attempt_id = request.attempt_id.clone();
+        let base_done = completed_bytes;
+        let dialogue_cb = Arc::clone(&dialogue);
+
+        log(
+            event_tx,
+            &request.task_id,
+            format!(
+                "HF 子文件 [{}/{}]: {} ({} B)",
+                idx + 1,
+                sub_files.len(),
+                rel,
+                expected_size
+            ),
+        );
+
+        let outcome = tokio_rt.block_on(execute_http_download(
+            cfg,
+            rate_limiter.clone(),
+            Arc::clone(cancel_flag),
+            move |p| {
+                let _ = prog_tx.send(WorkerEvent::Progress {
+                    task_id: prog_task_id.clone(),
+                    attempt_id: prog_attempt_id.clone(),
+                    bytes: base_done.saturating_add(p.bytes_received),
+                    total_bytes: Some(total_bytes),
+                    speed_bps: p.speed_bps,
+                });
+            },
+            move |rec| {
+                dialogue_cb.record(
+                    &rec.event,
+                    SiteDialogueDetails {
+                        method: rec.method,
+                        url: Some(rec.url),
+                        segment_id: rec.segment_id,
+                        status_code: rec.status_code,
+                        req_headers: rec.req_headers,
+                        resp_headers: rec.resp_headers,
+                        latency_ms: rec.latency_ms,
+                        bytes_transferred: rec.bytes_transferred,
+                        body_preview: None,
+                        error_code: rec.error_code,
+                        hint_for_ai: rec.hint_for_ai,
+                    },
+                );
+            },
+        ));
+
+        match outcome {
+            Ok(res) => {
+                sub_files[idx].completed = true;
+                completed_bytes = completed_bytes.saturating_add(res.bytes_received);
+                completed_paths.push(res.final_path.to_string_lossy().to_string());
+                let _ = event_tx.send(WorkerEvent::HfSubFilesUpdated {
+                    task_id: request.task_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                    sub_files: sub_files.clone(),
+                    total_bytes,
+                    completed_paths: completed_paths.clone(),
+                });
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => {
+                dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+                let _ = event_tx.send(WorkerEvent::Cancelled {
+                    task_id: request.task_id,
+                    attempt_id: request.attempt_id,
+                });
+                return;
+            }
+            Err(err) => {
+                dialogue.finish("failed", Some(&format!("{:?}", err.code)), Some(&err.message));
+                log(event_tx, &request.task_id, format!("{:?}: {}", err.code, err.message));
+                fail(event_tx, &request.task_id, &request.attempt_id, err);
+                return;
+            }
+        }
+    }
+
+    let final_str = repo_dir.to_string_lossy().to_string();
+    let summary = format!(
+        "Hugging Face 仓库下载完成: {} | {} 个文件 | {} B",
+        final_str,
+        sub_files.len(),
+        completed_bytes
+    );
+    log(event_tx, &request.task_id, summary.clone());
+    dialogue.finish("completed", None, Some(&summary));
+    let _ = event_tx.send(WorkerEvent::Completed {
+        task_id: request.task_id,
+        attempt_id: request.attempt_id,
+        final_path: Some(final_str),
+    });
+}
+
 fn handle_request(
     request: StartRequest,
     event_tx: &WorkerEventSender,
@@ -1644,6 +1971,17 @@ fn handle_request(
     }
     if engine == "native_ftp" {
         handle_native_ftp_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+    if engine == "huggingface" {
+        handle_huggingface_request(
             request,
             event_tx,
             log_store,
@@ -2252,6 +2590,9 @@ mod tests {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            hf_source: None,
+            hf_sub_files: Vec::new(),
+            hf_token: None,
         });
 
         let mut failure = None;
@@ -2298,6 +2639,9 @@ mod tests {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            hf_source: None,
+            hf_sub_files: Vec::new(),
+            hf_token: None,
         };
         assert_eq!(
             output_template(&request, &resolved),

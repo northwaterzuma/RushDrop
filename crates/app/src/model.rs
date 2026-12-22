@@ -20,6 +20,26 @@ pub const EDITABLE_CATEGORIES: [&str; 5] = [
     CATEGORY_DOCUMENTS,
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfSubFileRecord {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub lfs_sha256: Option<String>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfSourceMeta {
+    pub repo_id: String,
+    pub repo_type: String,
+    pub revision: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub schema_version: u32,
@@ -58,6 +78,12 @@ pub struct TaskRecord {
     pub owned_artifact_paths: Vec<String>,
     #[serde(default)]
     pub referer: Option<String>,
+    #[serde(default)]
+    pub hf_sub_files: Vec<HfSubFileRecord>,
+    #[serde(default)]
+    pub hf_source: Option<HfSourceMeta>,
+    #[serde(default)]
+    pub aria2_gid: Option<String>,
 }
 
 impl TaskRecord {
@@ -100,14 +126,37 @@ impl TaskRecord {
         media_intent: Option<MediaIntent>,
         initial_state: TaskState,
     ) -> Self {
-        let (source_kind, raw_url) = match source {
-            SourceSpec::DirectHttp { url, .. } => ("direct_http", url.as_str()),
-            SourceSpec::PageUrl { url, .. } => ("page_url", url.as_str()),
-            SourceSpec::Hls { url, .. } => ("hls", url.as_str()),
-            SourceSpec::Dash { url, .. } => ("dash", url.as_str()),
-            SourceSpec::CapturedFile { url, .. } => ("captured_file", url.as_str()),
+        let (source_kind, raw_url, hf_source) = match source {
+            SourceSpec::DirectHttp { url, .. } => ("direct_http", url.as_str(), None),
+            SourceSpec::PageUrl { url, .. } => ("page_url", url.as_str(), None),
+            SourceSpec::Hls { url, .. } => ("hls", url.as_str(), None),
+            SourceSpec::Dash { url, .. } => ("dash", url.as_str(), None),
+            SourceSpec::CapturedFile { url, .. } => ("captured_file", url.as_str(), None),
+            SourceSpec::HuggingFace {
+                repo_id,
+                repo_type,
+                revision,
+                endpoint,
+                include_globs,
+                exclude_globs,
+            } => (
+                "huggingface",
+                repo_id.as_str(),
+                Some(HfSourceMeta {
+                    repo_id: repo_id.clone(),
+                    repo_type: repo_type.clone(),
+                    revision: revision.clone(),
+                    endpoint: endpoint.clone(),
+                    include_globs: include_globs.clone(),
+                    exclude_globs: exclude_globs.clone(),
+                }),
+            ),
         };
-        let redacted = mdm_ipc::redact_sensitive_url(raw_url);
+        let redacted = if source_kind == "huggingface" {
+            format!("hf://{}", raw_url)
+        } else {
+            mdm_ipc::redact_sensitive_url(raw_url)
+        };
         let category = infer_category(&output.file_name_hint, media_intent.is_some());
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -150,6 +199,9 @@ impl TaskRecord {
             error_code: None,
             owned_artifact_paths: Vec::new(),
             referer: None,
+            hf_sub_files: Vec::new(),
+            hf_source,
+            aria2_gid: None,
         }
     }
 }

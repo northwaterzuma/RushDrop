@@ -516,6 +516,29 @@ impl RustCatchDesktopApp {
                     .show(ctx, |ui| {
                         ui.label("输入 HTTP/HTTPS 直链或视频页面地址（支持 YouTube watch / shorts / youtu.be）");
                         ui.text_edit_singleline(&mut url);
+                        if mdm_tools::is_huggingface_url(&url) {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("HF 过滤:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pending_hf_include_globs)
+                                        .hint_text("留空下全部，如 *Q4_K_M*.gguf")
+                                        .desired_width(210.0),
+                                );
+                                if ui.small_button("全部").clicked() {
+                                    self.pending_hf_include_globs.clear();
+                                }
+                                if ui.small_button("仅 *.safetensors").clicked() {
+                                    self.pending_hf_include_globs = "*.safetensors".to_string();
+                                }
+                                if ui.small_button("仅 *Q4_K_M*.gguf").clicked() {
+                                    self.pending_hf_include_globs = "*Q4_K_M*.gguf".to_string();
+                                }
+                                if ui.small_button("仅 *.json").clicked() {
+                                    self.pending_hf_include_globs = "*.json".to_string();
+                                }
+                            });
+                        }
                         if !error.is_empty() {
                             ui.colored_label(egui::Color32::from_rgb(200, 40, 40), &error);
                         }
@@ -800,6 +823,14 @@ impl RustCatchDesktopApp {
                 let mut proxy_test_url = self.options_proxy_test_url.clone();
                 let mut cookies_input = self.options_ytdlp_cookies_file.clone();
                 let mut cookies_browser = self.options_ytdlp_cookies_from_browser.clone();
+                let mut hf_endpoint_draft = self.options_hf_endpoint.clone();
+                let mut hf_token_draft = self.options_hf_token_input.clone();
+                let hf_token_configured = self
+                    .state_store
+                    .as_ref()
+                    .is_some_and(|s| crate::store::has_hf_token(s.root_dir()));
+                let mut clear_hf_token_clicked = false;
+                let mut save_hf_token_clicked = false;
                 let synced_cookies_active = self
                     .synced_cookies_path()
                     .is_some_and(|p| p.is_file() && cookies_input.trim() == p.to_string_lossy());
@@ -1037,6 +1068,45 @@ impl RustCatchDesktopApp {
                                     "浏览器点击浮动条/拦截下载时静默直接开始（不弹出确认框）",
                                 );
                                 ui.separator();
+                                egui::CollapsingHeader::new("AI 模型源 (Hugging Face)")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("镜像源:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut hf_endpoint_draft)
+                                                    .desired_width(260.0),
+                                            );
+                                            if ui.button("官方").clicked() {
+                                                hf_endpoint_draft =
+                                                    mdm_tools::DEFAULT_HF_ENDPOINT.to_string();
+                                            }
+                                            if ui.button("hf-mirror").clicked() {
+                                                hf_endpoint_draft =
+                                                    mdm_tools::HF_MIRROR_ENDPOINT.to_string();
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(if hf_token_configured {
+                                                "HF Token: 已配置"
+                                            } else {
+                                                "HF Token: 未配置"
+                                            });
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut hf_token_draft)
+                                                    .password(true)
+                                                    .hint_text("hf_... (仅存于 secrets/，不进日志)")
+                                                    .desired_width(240.0),
+                                            );
+                                            if ui.button("保存 Token").clicked() {
+                                                save_hf_token_clicked = true;
+                                            }
+                                            if hf_token_configured && ui.button("清除").clicked() {
+                                                clear_hf_token_clicked = true;
+                                            }
+                                        });
+                                    });
+                                ui.separator();
                                 egui::CollapsingHeader::new("分类扩展名规则 (逗号分隔)")
                                     .default_open(false)
                                     .show(ui, |ui| {
@@ -1132,6 +1202,8 @@ impl RustCatchDesktopApp {
                 self.options_proxy_test_url = proxy_test_url.clone();
                 self.options_ytdlp_cookies_file = cookies_input;
                 self.options_ytdlp_cookies_from_browser = cookies_browser;
+                self.options_hf_endpoint = hf_endpoint_draft;
+                self.options_hf_token_input = hf_token_draft;
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
@@ -1180,7 +1252,27 @@ impl RustCatchDesktopApp {
                 if clear_synced_cookies_clicked {
                     let _ = self.clear_synced_cookies();
                 }
+                if save_hf_token_clicked {
+                    if let Some(ref store) = self.state_store
+                        && !self.options_hf_token_input.trim().is_empty()
+                    {
+                        let _ = crate::store::save_hf_token(
+                            store.root_dir(),
+                            &self.options_hf_token_input,
+                        );
+                        self.options_hf_token_input.clear();
+                    }
+                }
+                if clear_hf_token_clicked {
+                    if let Some(ref store) = self.state_store {
+                        let _ = crate::store::clear_hf_token(store.root_dir());
+                    }
+                }
                 if save {
+                    if let Ok(ep) = mdm_tools::validate_hf_endpoint(&self.options_hf_endpoint) {
+                        self.hf_endpoint = ep.clone();
+                        self.options_hf_endpoint = ep;
+                    }
                     let parsed_kbs = self
                         .options_rate_limit_kbs
                         .trim()

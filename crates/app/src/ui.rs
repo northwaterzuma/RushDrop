@@ -176,6 +176,7 @@ pub struct RustCatchDesktopApp {
     pub network_mode: String,
     pub proxy_url: Option<String>,
     pub default_download_dir: Option<String>,
+    pub hf_endpoint: String,
     pub ipc_rx: Option<Receiver<PendingIpcCall>>,
     pub ipc_server: Option<ControlIpcServer>,
     pub pending_shutdown: bool,
@@ -183,6 +184,9 @@ pub struct RustCatchDesktopApp {
     pub options_dir_input: String,
     pub options_rate_limit_kbs: String,
     pub options_proxy_input: String,
+    pub options_hf_endpoint: String,
+    pub options_hf_token_input: String,
+    pub pending_hf_include_globs: String,
     pub ytdlp_cookies_file: Option<String>,
     pub options_ytdlp_cookies_file: String,
     pub ytdlp_cookies_from_browser: Option<String>,
@@ -310,6 +314,7 @@ impl Default for RustCatchDesktopApp {
             network_mode: "system".to_string(),
             proxy_url: None,
             default_download_dir: None,
+            hf_endpoint: mdm_tools::DEFAULT_HF_ENDPOINT.to_string(),
             ipc_rx: None,
             ipc_server: None,
             pending_shutdown: false,
@@ -317,6 +322,9 @@ impl Default for RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            options_hf_endpoint: mdm_tools::DEFAULT_HF_ENDPOINT.to_string(),
+            options_hf_token_input: String::new(),
+            pending_hf_include_globs: String::new(),
             ytdlp_cookies_file: None,
             options_ytdlp_cookies_file: String::new(),
             ytdlp_cookies_from_browser: None,
@@ -564,6 +572,7 @@ impl RustCatchDesktopApp {
             network_mode: "system".to_string(),
             proxy_url: None,
             default_download_dir: None,
+            hf_endpoint: mdm_tools::DEFAULT_HF_ENDPOINT.to_string(),
             ipc_rx: None,
             ipc_server: None,
             pending_shutdown: false,
@@ -571,6 +580,9 @@ impl RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            options_hf_endpoint: mdm_tools::DEFAULT_HF_ENDPOINT.to_string(),
+            options_hf_token_input: String::new(),
+            pending_hf_include_globs: String::new(),
             ytdlp_cookies_file: None,
             options_ytdlp_cookies_file: String::new(),
             ytdlp_cookies_from_browser: None,
@@ -686,6 +698,8 @@ impl RustCatchDesktopApp {
                     .and_then(mdm_tools::validate_cookies_browser)
                     .map(str::to_string);
                 app.default_download_dir = persisted.default_download_dir.clone();
+                app.hf_endpoint = persisted.hf_endpoint.clone();
+                app.options_hf_endpoint = persisted.hf_endpoint.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.launch_at_startup = persisted.launch_at_startup;
                 app.category_rules = normalize_category_rules(&persisted.category_rules);
@@ -758,6 +772,7 @@ impl RustCatchDesktopApp {
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
             ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
             default_download_dir: self.default_download_dir.clone(),
+            hf_endpoint: self.hf_endpoint.clone(),
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
             category_rules: self.category_rules.clone(),
@@ -828,6 +843,18 @@ impl RustCatchDesktopApp {
             );
             return false;
         }
+        let hf_token = if task.source_kind == "huggingface" {
+            self.state_store
+                .as_ref()
+                .and_then(|s| crate::store::load_hf_token(s.root_dir()))
+        } else {
+            None
+        };
+        let engine_mode = if task.source_kind == "huggingface" {
+            DownloadEngineMode::HuggingFace
+        } else {
+            DownloadEngineMode::Auto
+        };
         self.worker.start(StartRequest {
             task_id: task.task_id.clone(),
             attempt_id,
@@ -835,13 +862,16 @@ impl RustCatchDesktopApp {
             file_name_hint: task.output.file_name_hint.clone(),
             output_dir: task.output.directory_ref.clone(),
             media_intent: task.media_intent.clone(),
-            engine_mode: DownloadEngineMode::Auto,
+            engine_mode,
             max_connections: self.default_max_connections.clamp(1, 32),
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
             ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
             referer: task.referer.clone(),
+            hf_source: task.hf_source.clone(),
+            hf_sub_files: task.hf_sub_files.clone(),
+            hf_token,
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
@@ -990,6 +1020,32 @@ impl RustCatchDesktopApp {
                     LogLevel::Info
                 };
                 self.push_log(level, &task_id, message);
+            }
+            WorkerEvent::HfSubFilesUpdated {
+                task_id,
+                attempt_id,
+                sub_files,
+                total_bytes,
+                completed_paths,
+            } => {
+                let mut changed = false;
+                if let Some(task) = self.coordinator.tasks.get_mut(&task_id)
+                    && task.attempt_id.as_deref() == Some(attempt_id.as_str())
+                {
+                    task.hf_sub_files = sub_files;
+                    task.total_bytes = Some(total_bytes);
+                    task.size_kind = mdm_ipc::SizeKind::Exact;
+                    for p in completed_paths {
+                        if !task.owned_artifact_paths.iter().any(|x| x == &p) {
+                            task.owned_artifact_paths.push(p);
+                        }
+                    }
+                    task.revision += 1;
+                    changed = true;
+                }
+                if changed {
+                    self.persist_state();
+                }
             }
             WorkerEvent::Progress {
                 task_id,
@@ -1419,7 +1475,28 @@ impl RustCatchDesktopApp {
             media_intent.as_ref(),
             DownloadEngineMode::Auto,
         );
-        let source = if matches!(routed_engine, "native_http" | "native_ftp") {
+        let source = if routed_engine == "huggingface" {
+            let Some(target) = mdm_tools::parse_hf_target(&self.pending_url, &self.hf_endpoint)
+            else {
+                self.dialog_error = Some(format!("无效的 Hugging Face 地址: {}", self.pending_url));
+                return false;
+            };
+            let include_globs: Vec<String> = self
+                .pending_hf_include_globs
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            SourceSpec::HuggingFace {
+                repo_id: target.repo_id,
+                repo_type: target.repo_type.as_str().to_string(),
+                revision: target.revision,
+                endpoint: target.endpoint,
+                include_globs,
+                exclude_globs: Vec::new(),
+            }
+        } else if matches!(routed_engine, "native_http" | "native_ftp") {
             SourceSpec::DirectHttp {
                 url: self.pending_url.clone(),
                 page_url: None,
@@ -1724,6 +1801,7 @@ impl RustCatchDesktopApp {
         let kbps = self.worker.global_rate_limit() / 1024;
         self.options_rate_limit_kbs = kbps.to_string();
         self.options_proxy_input = self.proxy_url.clone().unwrap_or_default();
+        self.options_hf_endpoint = self.hf_endpoint.clone();
         self.options_ytdlp_cookies_file = self.ytdlp_cookies_file.clone().unwrap_or_default();
         self.options_ytdlp_cookies_from_browser =
             self.ytdlp_cookies_from_browser.clone().unwrap_or_default();

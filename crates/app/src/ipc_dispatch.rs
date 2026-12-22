@@ -316,6 +316,11 @@ impl RustCatchDesktopApp {
                 Ok(_) => (IpcResponse::ok(self.lan_drop_status_json(true)), false),
                 Err(err) => (IpcResponse::err(10, ErrorCode::InternalError, err), false),
             },
+            "hf.inspect" => (self.ipc_hf_inspect(&req.args), false),
+            "hf.add" => (self.ipc_hf_add(&req.args), false),
+            "hf.token.set" => (self.ipc_hf_token_set(&req.args), false),
+            "hf.token.clear" => (self.ipc_hf_token_clear(), false),
+            "hf.token.status" => (self.ipc_hf_token_status(), false),
             "limit.get" => (
                 IpcResponse::ok(serde_json::json!({
                     "global_rate_limit_bps": self.worker.global_rate_limit(),
@@ -581,7 +586,23 @@ impl RustCatchDesktopApp {
             .unwrap_or("main")
             .to_string();
 
-        let source = if matches!(routed_engine, "native_http" | "native_ftp") {
+        let source = if routed_engine == "huggingface" {
+            let Some(target) = mdm_tools::parse_hf_target(raw_url, &self.hf_endpoint) else {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid Hugging Face URL/repo: {}", raw_url),
+                );
+            };
+            SourceSpec::HuggingFace {
+                repo_id: target.repo_id,
+                repo_type: target.repo_type.as_str().to_string(),
+                revision: target.revision,
+                endpoint: target.endpoint,
+                include_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+            }
+        } else if matches!(routed_engine, "native_http" | "native_ftp") {
             SourceSpec::DirectHttp {
                 url: raw_url.to_string(),
                 page_url: None,
@@ -685,13 +706,26 @@ impl RustCatchDesktopApp {
                         file_name_hint: task.output.file_name_hint.clone(),
                         output_dir: task.output.directory_ref.clone(),
                         media_intent: task.media_intent.clone(),
-                        engine_mode,
+                        engine_mode: if task.source_kind == "huggingface" {
+                            DownloadEngineMode::HuggingFace
+                        } else {
+                            engine_mode
+                        },
                         max_connections: max_conns,
                         network_mode: self.network_mode.clone(),
                         proxy_url: self.proxy_url.clone(),
                         ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
                         ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
                         referer: task.referer.clone(),
+                        hf_source: task.hf_source.clone(),
+                        hf_sub_files: task.hf_sub_files.clone(),
+                        hf_token: if task.source_kind == "huggingface" {
+                            self.state_store
+                                .as_ref()
+                                .and_then(|s| crate::store::load_hf_token(s.root_dir()))
+                        } else {
+                            None
+                        },
                     });
                 }
             }
@@ -1104,12 +1138,269 @@ impl RustCatchDesktopApp {
         IpcResponse::ok(serde_json::json!({ "imported": imported }))
     }
 
+    fn ipc_hf_token_status(&self) -> IpcResponse {
+        let configured = self
+            .state_store
+            .as_ref()
+            .is_some_and(|s| crate::store::has_hf_token(s.root_dir()));
+        IpcResponse::ok(serde_json::json!({
+            "configured": configured,
+            "endpoint": self.hf_endpoint,
+        }))
+    }
+
+    fn ipc_hf_token_set(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(ref store) = self.state_store else {
+            return IpcResponse::err(10, ErrorCode::InternalError, "State store unavailable");
+        };
+        let Some(tok) = args
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing non-empty token");
+        };
+        match crate::store::save_hf_token(store.root_dir(), tok) {
+            Ok(()) => IpcResponse::ok(serde_json::json!({ "configured": true })),
+            Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+        }
+    }
+
+    fn ipc_hf_token_clear(&self) -> IpcResponse {
+        let Some(ref store) = self.state_store else {
+            return IpcResponse::err(10, ErrorCode::InternalError, "State store unavailable");
+        };
+        match crate::store::clear_hf_token(store.root_dir()) {
+            Ok(()) => IpcResponse::ok(serde_json::json!({ "configured": false })),
+            Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+        }
+    }
+
+    fn resolve_hf_target_from_args(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<(mdm_tools::HfTarget, Vec<String>, Vec<String>), IpcResponse> {
+        let raw = args
+            .get("repo_or_url")
+            .or_else(|| args.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing repo_or_url")
+            })?;
+        let endpoint_override = args
+            .get("endpoint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let default_ep = endpoint_override.unwrap_or(&self.hf_endpoint);
+        let mut target = mdm_tools::parse_hf_target(raw, default_ep).ok_or_else(|| {
+            IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                format!("Invalid Hugging Face target '{}'", raw),
+            )
+        })?;
+        if let Some(ep) = endpoint_override {
+            target.endpoint = mdm_tools::validate_hf_endpoint(ep)
+                .map_err(|e| IpcResponse::err(2, e.code, e.message))?;
+        }
+        if let Some(rt) = args.get("repo_type").and_then(|v| v.as_str())
+            && !rt.trim().is_empty()
+        {
+            target.repo_type = mdm_tools::HfRepoType::parse_str(rt);
+        }
+        if let Some(rev) = args.get("rev").or_else(|| args.get("revision")).and_then(|v| v.as_str())
+            && !rev.trim().is_empty()
+        {
+            target.revision = rev.trim().to_string();
+        }
+        let read_globs = |key: &str| -> Vec<String> {
+            args.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok((target, read_globs("include"), read_globs("exclude")))
+    }
+
+    fn ipc_hf_inspect(&self, args: &serde_json::Value) -> IpcResponse {
+        let (target, inc, exc) = match self.resolve_hf_target_from_args(args) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let token = self
+            .state_store
+            .as_ref()
+            .and_then(|s| crate::store::load_hf_token(s.root_dir()));
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return IpcResponse::err(10, ErrorCode::InternalError, e.to_string());
+            }
+        };
+        let fetched = rt.block_on(mdm_tools::fetch_hf_repo_files(
+            &target,
+            token.as_deref(),
+            &self.network_mode,
+            self.proxy_url.as_deref(),
+        ));
+        let files = match fetched {
+            Ok(list) => mdm_tools::filter_hf_files(list, &inc, &exc),
+            Err(err) => return err_response(err),
+        };
+        let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        IpcResponse::ok(serde_json::json!({
+            "repo_id": target.repo_id,
+            "repo_type": target.repo_type.as_str(),
+            "revision": target.revision,
+            "endpoint": target.endpoint,
+            "file_count": files.len(),
+            "total_bytes": total_bytes,
+            "files": files,
+        }))
+    }
+
+    fn ipc_hf_add(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let (target, inc, exc) = match self.resolve_hf_target_from_args(args) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let caller = cli_caller();
+        let req_id = format!("hf-add-{}", Uuid::new_v4());
+        let idem_key = args
+            .get("idempotency_key")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("hf-{}-{}", target.repo_id, Uuid::new_v4()));
+        let dir_ref = args
+            .get("out_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(self.effective_download_dir()));
+        let queue_id = args
+            .get("queue")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        let hint = target.repo_id.replace('/', "__");
+        let source = SourceSpec::HuggingFace {
+            repo_id: target.repo_id.clone(),
+            repo_type: target.repo_type.as_str().to_string(),
+            revision: target.revision.clone(),
+            endpoint: target.endpoint.clone(),
+            include_globs: inc,
+            exclude_globs: exc,
+        };
+        let output = OutputPolicy {
+            directory_policy: DirectoryPolicy::UserSelected,
+            file_name_hint: hint,
+            directory_ref: dir_ref,
+            queue_id: Some(queue_id),
+            collision: CollisionPolicy::Overwrite,
+        };
+        let resp = self.coordinator.add_task(
+            &caller,
+            &req_id,
+            &idem_key,
+            &source,
+            output,
+            None,
+            format!("{}-profile", self.network_mode),
+            None,
+        );
+        if let Some(err) = resp.error {
+            return err_response(err);
+        }
+        let Some(task_id) = resp.task_id else {
+            return IpcResponse::err(10, ErrorCode::InternalError, "Missing task_id");
+        };
+        let start_now = args
+            .get("start_now")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let max_conns = args
+            .get("connections")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as u8).clamp(1, 32))
+            .unwrap_or_else(|| self.default_max_connections.clamp(1, 32));
+        if start_now {
+            let rev = self
+                .coordinator
+                .tasks
+                .get(&task_id)
+                .map(|t| t.revision)
+                .unwrap_or(1);
+            let ctrl = self.coordinator.control_task(
+                &caller,
+                &format!("hf-start-{}", Uuid::new_v4()),
+                &task_id,
+                rev,
+                ControlOp::Resume,
+                now_epoch_ms(),
+            );
+            if let Some(err) = ctrl.error {
+                return err_response(err);
+            }
+            if let Some(task) = self.coordinator.tasks.get(&task_id)
+                && let Some(attempt_id) = task.attempt_id.clone()
+            {
+                let token = self
+                    .state_store
+                    .as_ref()
+                    .and_then(|s| crate::store::load_hf_token(s.root_dir()));
+                self.worker.start(StartRequest {
+                    task_id: task.task_id.clone(),
+                    attempt_id,
+                    page_url: task.worker_source_url.clone(),
+                    file_name_hint: task.output.file_name_hint.clone(),
+                    output_dir: task.output.directory_ref.clone(),
+                    media_intent: None,
+                    engine_mode: DownloadEngineMode::HuggingFace,
+                    max_connections: max_conns,
+                    network_mode: self.network_mode.clone(),
+                    proxy_url: self.proxy_url.clone(),
+                    ytdlp_cookies_file: None,
+                    ytdlp_cookies_from_browser: None,
+                    referer: None,
+                    hf_source: task.hf_source.clone(),
+                    hf_sub_files: task.hf_sub_files.clone(),
+                    hf_token: token,
+                });
+            }
+            self.queue_running = true;
+        }
+        self.persist_state();
+        let snap = self.coordinator.tasks.get(&task_id).map(|t| t.to_snapshot());
+        IpcResponse::ok(serde_json::json!({
+            "task_id": task_id,
+            "engine": "huggingface",
+            "snapshot": snap,
+        }))
+    }
+
     fn ipc_config_get(&self, args: &serde_json::Value) -> IpcResponse {
         let full = serde_json::json!({
             "close_to_tray": self.close_to_tray,
             "default_download_dir": self.effective_download_dir(),
             "default_max_connections": self.default_max_connections,
             "enable_high_concurrency_cap": self.enable_high_concurrency_cap,
+            "hf_endpoint": self.hf_endpoint,
             "network_mode": self.network_mode,
             "proxy_url": self.proxy_url,
             "ytdlp_cookies_file": self.ytdlp_cookies_file,
@@ -1204,6 +1495,13 @@ impl RustCatchDesktopApp {
                     Some(mdm_engine::normalize_proxy_url_for_remote_dns(raw_val))
                 };
             }
+            "hf_endpoint" => match mdm_tools::validate_hf_endpoint(raw_val) {
+                Ok(ep) => {
+                    self.hf_endpoint = ep.clone();
+                    self.options_hf_endpoint = ep;
+                }
+                Err(err) => return IpcResponse::err(2, err.code, err.message),
+            },
             "ytdlp_cookies_file" => {
                 let cleaned = raw_val.trim();
                 self.ytdlp_cookies_file = if cleaned.is_empty()

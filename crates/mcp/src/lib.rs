@@ -61,12 +61,50 @@ impl McpServer {
                 let url = args["url"].as_str().unwrap_or("");
                 let hint = args["file_name_hint"].as_str().unwrap_or("download.bin");
                 let idem = args["idempotency_key"].as_str().unwrap_or("mcp-default-key");
-                let source = SourceSpec::DirectHttp {
-                    url: url.to_string(),
-                    page_url: None,
-                    method: "GET".to_string(),
-                    replayability: Replayability::Unknown,
-                    replayability_evidence_ref: None,
+                let is_hf = args.get("source_kind").and_then(|v| v.as_str()) == Some("huggingface")
+                    || url.starts_with("hf://")
+                    || url.starts_with("https://huggingface.co/")
+                    || url.starts_with("https://hf-mirror.com/");
+                let source = if is_hf {
+                    let ep = if url.starts_with("https://hf-mirror.com/") {
+                        "https://hf-mirror.com"
+                    } else {
+                        "https://huggingface.co"
+                    };
+                    let repo = url
+                        .trim_start_matches("hf://")
+                        .trim_start_matches("https://huggingface.co/")
+                        .trim_start_matches("https://hf-mirror.com/")
+                        .trim_matches('/')
+                        .to_string();
+                    SourceSpec::HuggingFace {
+                        repo_id: repo,
+                        repo_type: args
+                            .get("repo_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("model")
+                            .to_string(),
+                        revision: args
+                            .get("revision")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("main")
+                            .to_string(),
+                        endpoint: args
+                            .get("endpoint")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(ep)
+                            .to_string(),
+                        include_globs: Vec::new(),
+                        exclude_globs: Vec::new(),
+                    }
+                } else {
+                    SourceSpec::DirectHttp {
+                        url: url.to_string(),
+                        page_url: None,
+                        method: "GET".to_string(),
+                        replayability: Replayability::Unknown,
+                        replayability_evidence_ref: None,
+                    }
                 };
                 let output = OutputPolicy {
                     directory_policy: DirectoryPolicy::CategoryDefault,

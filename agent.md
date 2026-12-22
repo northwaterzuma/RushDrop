@@ -135,7 +135,7 @@
 
 ### 15. `doctor` & `register-host` —— 诊断与浏览器宿主注册
 - `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
-- `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，默认已内置固定扩展 ID `dhijcoaeibjnahlopghmegilfdcebbef` 且 GUI 启动自动注册，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
+- `register-host [--exe <path>] [--extension-id <id>] [--extra-extension-id <csv>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，默认已内置固定 Chromium 扩展 ID `dhijcoaeibjnahlopghmegilfdcebbef` 与 Firefox 扩展 ID `extension@rushdrop.app` 且 GUI 启动自动双清单注册，`--extra-extension-id` 支持逗号分隔附加商店/自定义扩展 ID，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
 
 ### 16. `lan-drop` —— 手机局域网 Web 投递（鸿蒙 / iOS / 安卓）
 - 默认关闭、仅允许局域网/回环/私网 IP、所有 `/api/*` 需 `Bearer` 或 `X-RushDrop-Token` 口令鉴权，且仅开放 `task.add`、`task.list`、`daemon.status` 最小权限。

@@ -17,6 +17,118 @@ pub const FIREFOX_NMH_SUBKEY: &str =
     r"Software\Mozilla\NativeMessagingHosts\com.rushdrop.bridge";
 /// Built-in fixed 32-char Chrome/Edge extension ID derived from `extension/manifest.json` `"key"`.
 pub const OFFICIAL_CHROME_EXTENSION_ID: &str = "dhijcoaeibjnahlopghmegilfdcebbef";
+/// Official Gecko add-on ID used for Firefox AMO packages.
+pub const OFFICIAL_FIREFOX_EXTENSION_ID: &str = "extension@rushdrop.app";
+/// Store-assigned 32-char Chromium extension IDs (populated after Web Store / Edge Add-ons approval).
+pub const OFFICIAL_STORE_CHROME_IDS: &[&str] = &[];
+pub const NMH_FIREFOX_MANIFEST_FILENAME: &str = "com.rushdrop.bridge.firefox.json";
+
+/// Normalizes a raw extension ID or origin string into canonical form:
+/// - Chromium: `chrome-extension://<32-char-a..p>/`
+/// - Firefox:  `moz-addon://<user@domain|{uuid}>/`
+pub fn canonical_extension_origin(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("chrome-extension://") {
+        let id = rest.trim_matches('/');
+        return (!id.is_empty()).then(|| format!("chrome-extension://{}/", id));
+    }
+    if let Some(rest) = s.strip_prefix("moz-addon://") {
+        let id = rest.trim_matches('/');
+        return (!id.is_empty()).then(|| format!("moz-addon://{}/", id));
+    }
+    if s.contains('@') || (s.starts_with('{') && s.ends_with('}')) {
+        return Some(format!("moz-addon://{}/", s));
+    }
+    if s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        return Some(format!("chrome-extension://{}/", s));
+    }
+    None
+}
+
+/// Builds Chromium `com.rushdrop.bridge.json` manifest JSON (`allowed_origins`).
+pub fn generate_chromium_native_host_manifest(
+    host_exe_abs_path: &str,
+    allowed_extension_ids: &[String],
+) -> serde_json::Value {
+    let mut origins: Vec<String> = Vec::new();
+    for raw in allowed_extension_ids {
+        let origin = canonical_extension_origin(raw)
+            .unwrap_or_else(|| format!("chrome-extension://{}/", raw.trim().trim_matches('/')));
+        if !origins.iter().any(|o| o == &origin) {
+            origins.push(origin);
+        }
+    }
+    serde_json::json!({
+        "name": "com.rushdrop.bridge",
+        "description": "RushDrop Native Messaging Host Bridge",
+        "path": host_exe_abs_path,
+        "type": "stdio",
+        "allowed_origins": origins
+    })
+}
+
+/// Builds Firefox `com.rushdrop.bridge.firefox.json` manifest JSON (`allowed_extensions`).
+pub fn generate_firefox_native_host_manifest(
+    host_exe_abs_path: &str,
+    allowed_extensions: &[String],
+) -> serde_json::Value {
+    let mut exts: Vec<String> = Vec::new();
+    for raw in allowed_extensions {
+        let trimmed = raw
+            .trim()
+            .trim_matches('/')
+            .strip_prefix("moz-addon://")
+            .unwrap_or(raw.trim().trim_matches('/'))
+            .trim_matches('/');
+        if !trimmed.is_empty() && !exts.iter().any(|e| e == trimmed) {
+            exts.push(trimmed.to_string());
+        }
+    }
+    serde_json::json!({
+        "name": "com.rushdrop.bridge",
+        "description": "RushDrop Native Messaging Host Bridge",
+        "path": host_exe_abs_path,
+        "type": "stdio",
+        "allowed_extensions": exts
+    })
+}
+
+/// Splits comma-separated extension IDs into `(chromium_ids, firefox_ids)`, always including
+/// built-in official IDs.
+pub fn partition_extension_ids(extra_csv: &str) -> (Vec<String>, Vec<String>) {
+    let mut chromium = vec![OFFICIAL_CHROME_EXTENSION_ID.to_string()];
+    for id in OFFICIAL_STORE_CHROME_IDS {
+        if !id.is_empty() && !chromium.iter().any(|x| x == id) {
+            chromium.push((*id).to_string());
+        }
+    }
+    let mut firefox = vec![OFFICIAL_FIREFOX_EXTENSION_ID.to_string()];
+    for token in extra_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned = token.trim_matches('/');
+        if let Some(rest) = cleaned.strip_prefix("moz-addon://") {
+            let id = rest.trim_matches('/');
+            if !id.is_empty() && !firefox.iter().any(|x| x == id) {
+                firefox.push(id.to_string());
+            }
+        } else if cleaned.contains('@') || (cleaned.starts_with('{') && cleaned.ends_with('}')) {
+            if !firefox.iter().any(|x| x == cleaned) {
+                firefox.push(cleaned.to_string());
+            }
+        } else {
+            let id = cleaned
+                .strip_prefix("chrome-extension://")
+                .unwrap_or(cleaned)
+                .trim_matches('/');
+            if !id.is_empty() && !chromium.iter().any(|x| x == id) {
+                chromium.push(id.to_string());
+            }
+        }
+    }
+    (chromium, firefox)
+}
 
 fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     let mut cleaned = Vec::with_capacity(input.len());

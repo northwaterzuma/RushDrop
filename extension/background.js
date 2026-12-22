@@ -376,6 +376,10 @@ class NativeBridgeClient {
         if (!neg || neg.status !== "ok") {
           throw new Error((neg && neg.error && neg.error.message) || "hello.negotiate failed");
         }
+        if (neg.data) {
+          this.hostVersion = neg.data.host_version || null;
+          this.minExtensionVersion = neg.data.min_extension_version || null;
+        }
 
         // 2. Enroll
         const enr = await this.sendRaw({
@@ -402,7 +406,10 @@ class NativeBridgeClient {
         if (!chal || chal.status !== "ok" || !chal.data) {
           throw new Error((chal && chal.error && chal.error.message) || "hello.challenge failed");
         }
-        const origin = `chrome-extension://${chrome.runtime.id}/`;
+        const rtId = String(chrome.runtime.id || "").trim();
+        const origin = (rtId.includes("@") || rtId.startsWith("{"))
+          ? `moz-addon://${rtId}/`
+          : `chrome-extension://${rtId}/`;
         const proof = await computeHelloProofHex(
           secretHex,
           1,
@@ -1240,6 +1247,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           connected,
           lastError: nativeClient.lastError,
           extensionId: chrome.runtime.id,
+          extensionVersion: chrome.runtime.getManifest ? chrome.runtime.getManifest().version : "1.4.0",
+          hostVersion: nativeClient.hostVersion || null,
+          minExtensionVersion: nativeClient.minExtensionVersion || null,
           autoInterceptEnabled,
           candidates: list
         });

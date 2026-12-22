@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Loads `allowed_origins` from a `com.rushdrop.bridge.json` Native Messaging manifest file.
+pub const MIN_EXTENSION_VERSION: &str = "1.4.0";
+
+/// Loads `allowed_origins` and `allowed_extensions` from a Native Messaging manifest file,
+/// normalizing each entry through `canonical_extension_origin`.
 pub fn load_allowed_origins_from_manifest(manifest_path: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(manifest_path) else {
         return Vec::new();
@@ -15,15 +18,38 @@ pub fn load_allowed_origins_from_manifest(manifest_path: &Path) -> Vec<String> {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Vec::new();
     };
-    json.get("allowed_origins")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut out = Vec::new();
+    for key in ["allowed_origins", "allowed_extensions"] {
+        if let Some(arr) = json.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(canon) = mdm_app::autostart::canonical_extension_origin(s)
+                    && !out.iter().any(|x| x == &canon)
+                {
+                    out.push(canon);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts and canonicalizes the caller extension origin from process argv:
+/// - Chromium: `[exe, "chrome-extension://<id>/", "--parent-window=..."]`
+/// - Firefox:  `[exe, "/path/to/com.rushdrop.bridge.firefox.json", "extension@rushdrop.app"]`
+pub fn resolve_caller_origin_from_args(args: &[String]) -> Option<String> {
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.starts_with("--") || trimmed.to_ascii_lowercase().ends_with(".json") {
+            continue;
+        }
+        if let Some(canon) = mdm_app::autostart::canonical_extension_origin(trimmed) {
+            return Some(canon);
+        }
+    }
+    None
 }
 
 pub struct NativeHostSession {
@@ -667,6 +693,8 @@ impl NativeHostSession {
                 data: Some(serde_json::json!({
                     "stage": "negotiated",
                     "selected_version": 1,
+                    "host_version": env!("CARGO_PKG_VERSION"),
+                    "min_extension_version": MIN_EXTENSION_VERSION,
                     "capabilities": ["handoff_v1", "capture_v1", "context_v1", "media_v1", "cookies_sync_v1"],
                     "max_frame_bytes": MAX_FRAME_BYTES
                 })),

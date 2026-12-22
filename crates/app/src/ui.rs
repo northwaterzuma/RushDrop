@@ -1964,17 +1964,7 @@ impl RustCatchDesktopApp {
         self.install_browser_bridge_from_ui(&extra);
     }
 
-    pub fn build_browser_bridge_manifest(&self, extension_id_raw: &str) -> serde_json::Value {
-        let extra_ext_id = extension_id_raw.trim().trim_matches('/');
-        let mut allowed_origins = vec![format!(
-            "chrome-extension://{}/",
-            crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
-        )];
-        if !extra_ext_id.is_empty()
-            && extra_ext_id != crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
-        {
-            allowed_origins.push(format!("chrome-extension://{}/", extra_ext_id));
-        }
+    fn resolve_nmhost_exe_path() -> String {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
@@ -1984,20 +1974,27 @@ impl RustCatchDesktopApp {
         } else {
             "rushdrop-nmhost"
         };
-        let nmhost_path =
-            crate::autostart::strip_windows_verbatim_prefix(&exe_dir.join(nmhost_name));
-        serde_json::json!({
-            "name": "com.rushdrop.bridge",
-            "description": "RushDrop Native Messaging Host Bridge",
-            "path": nmhost_path.to_string_lossy(),
-            "type": "stdio",
-            "allowed_origins": allowed_origins
-        })
+        crate::autostart::strip_windows_verbatim_prefix(&exe_dir.join(nmhost_name))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    pub fn build_browser_bridge_manifest(&self, extension_id_raw: &str) -> serde_json::Value {
+        let (chromium_ids, _) = crate::autostart::partition_extension_ids(extension_id_raw);
+        let nmhost_path = Self::resolve_nmhost_exe_path();
+        crate::autostart::generate_chromium_native_host_manifest(&nmhost_path, &chromium_ids)
+    }
+
+    pub fn build_firefox_bridge_manifest(&self, extension_id_raw: &str) -> serde_json::Value {
+        let (_, firefox_ids) = crate::autostart::partition_extension_ids(extension_id_raw);
+        let nmhost_path = Self::resolve_nmhost_exe_path();
+        crate::autostart::generate_firefox_native_host_manifest(&nmhost_path, &firefox_ids)
     }
 
     pub fn install_browser_bridge_from_ui(&mut self, extension_id_raw: &str) {
         let extra_ext_id = extension_id_raw.trim().trim_matches('/');
-        let manifest_json = self.build_browser_bridge_manifest(extra_ext_id);
+        let chromium_json = self.build_browser_bridge_manifest(extra_ext_id);
+        let firefox_json = self.build_firefox_bridge_manifest(extra_ext_id);
         let data_dir = self
             .state_store
             .as_ref()
@@ -2007,20 +2004,31 @@ impl RustCatchDesktopApp {
             self.browser_integration_status = Some((false, format!("创建目录失败: {}", err)));
             return;
         }
-        let manifest_path = data_dir.join("com.rushdrop.bridge.json");
-        let body = serde_json::to_string_pretty(&manifest_json).unwrap_or_default();
-        if let Err(err) = std::fs::write(&manifest_path, &body) {
+        let manifest_path = data_dir.join(crate::autostart::NMH_MANIFEST_FILENAME);
+        let firefox_manifest_path = data_dir.join(crate::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
+        let chromium_body = serde_json::to_string_pretty(&chromium_json).unwrap_or_default();
+        let firefox_body = serde_json::to_string_pretty(&firefox_json).unwrap_or_default();
+        if let Err(err) = std::fs::write(&manifest_path, &chromium_body) {
             self.browser_integration_status = Some((false, format!("写入清单失败: {}", err)));
+            return;
+        }
+        if let Err(err) = std::fs::write(&firefox_manifest_path, &firefox_body) {
+            self.browser_integration_status =
+                Some((false, format!("写入 Firefox 清单失败: {}", err)));
             return;
         }
         let abs_manifest = crate::autostart::strip_windows_verbatim_prefix(
             &std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path),
+        );
+        let abs_firefox_manifest = crate::autostart::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&firefox_manifest_path).unwrap_or(firefox_manifest_path),
         );
 
         if cfg!(windows) {
             for subkey in [
                 crate::autostart::CHROME_NMH_SUBKEY,
                 crate::autostart::EDGE_NMH_SUBKEY,
+                crate::autostart::CHROMIUM_NMH_SUBKEY,
             ] {
                 if let Err(err) =
                     crate::autostart::set_native_host_registry_at(subkey, Some(&abs_manifest))
@@ -2030,6 +2038,14 @@ impl RustCatchDesktopApp {
                     return;
                 }
             }
+            if let Err(err) = crate::autostart::set_native_host_registry_at(
+                crate::autostart::FIREFOX_NMH_SUBKEY,
+                Some(&abs_firefox_manifest),
+            ) {
+                self.browser_integration_status =
+                    Some((false, format!("Firefox 注册表写入失败: {}", err)));
+                return;
+            }
         } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
             for (browser, target) in crate::autostart::native_host_manifest_paths(
@@ -2038,13 +2054,15 @@ impl RustCatchDesktopApp {
                 &home,
                 xdg.as_deref(),
             ) {
-                if browser == "firefox" {
-                    continue;
-                }
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Err(err) = std::fs::write(&target, &body) {
+                let content = if browser == "firefox" {
+                    &firefox_body
+                } else {
+                    &chromium_body
+                };
+                if let Err(err) = std::fs::write(&target, content) {
                     self.browser_integration_status =
                         Some((false, format!("写入 {} 清单失败: {}", browser, err)));
                     return;
@@ -2057,8 +2075,9 @@ impl RustCatchDesktopApp {
         self.browser_integration_status = Some((
             true,
             format!(
-                "Chrome & Edge 桥接已自动注册（固定扩展 ID: {}，清单: {}）",
+                "Chrome / Edge / Chromium / Firefox 桥接已自动注册（Chromium ID: {}，Firefox ID: {}，清单: {}）",
                 crate::autostart::OFFICIAL_CHROME_EXTENSION_ID,
+                crate::autostart::OFFICIAL_FIREFOX_EXTENSION_ID,
                 abs_manifest.display()
             ),
         ));

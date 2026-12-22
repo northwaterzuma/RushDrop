@@ -698,10 +698,17 @@ jobs:
           docker push "$IMAGE_REPO:$VER_TAG"
           docker push "$IMAGE_REPO:latest"
 
+      - name: Package Multi-Channel Browser Extensions
+        run: |
+          set -euo pipefail
+          python3 scripts/package_extensions.py --out-dir dist/extensions --verify
+          cp dist/extensions/rushdrop-ext-chromium-store.zip dist/
+          cp dist/extensions/rushdrop-ext-firefox-amo.zip dist/
+
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum rushdrop-win64-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-fnos-docker-image.tar.gz > SHA256SUMS.txt
+          sha256sum rushdrop-win64-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-fnos-docker-image.tar.gz rushdrop-ext-chromium-store.zip rushdrop-ext-firefox-amo.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
@@ -717,5 +724,7 @@ jobs:
             dist/rushdrop-linux-x86_64-portable.tar.gz
             dist/rushdrop-macos-arm64-portable.tar.gz
             dist/rushdrop-fnos-docker-image.tar.gz
+            dist/rushdrop-ext-chromium-store.zip
+            dist/rushdrop-ext-firefox-amo.zip
             dist/docker-compose.fnos.yml
             dist/SHA256SUMS.txt

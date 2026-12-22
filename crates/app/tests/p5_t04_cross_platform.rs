@@ -179,3 +179,38 @@ fn ytdlp_cookies_file_config_persists_and_clears() {
         assert_eq!(app.ytdlp_cookies_file, None);
     }
 }
+
+#[test]
+fn firefox_manifest_uses_allowed_extensions_without_allowed_origins() {
+    let home = PathBuf::from("/Users/testuser");
+    let mac_paths = native_host_manifest_paths(TargetOs::MacOs, "firefox", &home, None);
+    assert_eq!(mac_paths.len(), 1);
+    assert_eq!(mac_paths[0].0, "firefox");
+
+    let xdg = PathBuf::from("/tmp/custom-xdg");
+    let linux_paths = native_host_manifest_paths(TargetOs::Linux, "firefox", &home, Some(&xdg));
+    assert_eq!(linux_paths.len(), 1);
+    assert_eq!(linux_paths[0].0, "firefox");
+
+    let app = RustCatchDesktopApp::new_persistent(
+        temp_dir("rushdrop-ff-ui-data"),
+        temp_dir("rushdrop-ff-ui-logs"),
+    );
+    let ff_manifest = app.build_firefox_bridge_manifest("");
+    assert!(
+        ff_manifest.get("allowed_extensions").is_some(),
+        "Firefox manifest must include allowed_extensions"
+    );
+    assert!(
+        ff_manifest.get("allowed_origins").is_none(),
+        "Firefox manifest must NOT include allowed_origins"
+    );
+    assert_eq!(
+        ff_manifest["allowed_extensions"],
+        serde_json::json!([mdm_app::autostart::OFFICIAL_FIREFOX_EXTENSION_ID])
+    );
+
+    let cr_manifest = app.build_browser_bridge_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(cr_manifest.get("allowed_origins").is_some());
+    assert!(cr_manifest.get("allowed_extensions").is_none());
+}

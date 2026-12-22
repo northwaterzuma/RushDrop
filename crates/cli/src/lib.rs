@@ -34,17 +34,10 @@ pub fn generate_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extension_ids: &[String],
 ) -> serde_json::Value {
-    let origins: Vec<String> = allowed_extension_ids
-        .iter()
-        .map(|id| format!("chrome-extension://{}/", id.trim_matches('/')))
-        .collect();
-    serde_json::json!({
-        "name": "com.rushdrop.bridge",
-        "description": "RushDrop Native Messaging Host Bridge",
-        "path": host_exe_abs_path,
-        "type": "stdio",
-        "allowed_origins": origins
-    })
+    mdm_app::autostart::generate_chromium_native_host_manifest(
+        host_exe_abs_path,
+        allowed_extension_ids,
+    )
 }
 
 /// Generates a Firefox Native Messaging host manifest (`allowed_extensions`).
@@ -52,13 +45,7 @@ pub fn generate_firefox_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extensions: &[String],
 ) -> serde_json::Value {
-    serde_json::json!({
-        "name": "com.rushdrop.bridge",
-        "description": "RushDrop Native Messaging Host Bridge",
-        "path": host_exe_abs_path,
-        "type": "stdio",
-        "allowed_extensions": allowed_extensions
-    })
+    mdm_app::autostart::generate_firefox_native_host_manifest(host_exe_abs_path, allowed_extensions)
 }
 
 #[derive(Debug, Parser)]
@@ -613,6 +600,9 @@ pub struct RegisterHostArgs {
     /// Chrome/Edge extension ID allowed to connect via Native Messaging
     #[arg(long, default_value = mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID)]
     pub extension_id: String,
+    /// Additional comma-separated store/custom extension IDs (Chromium 32-char or Firefox user@domain)
+    #[arg(long, default_value = "")]
+    pub extra_extension_id: String,
     /// Write com.rushdrop.bridge.json manifest file to this path
     #[arg(long)]
     pub manifest_out: Option<PathBuf>,
@@ -714,7 +704,12 @@ fn handle_register_host(
         "edge" => vec![("edge", EDGE_NMH_SUBKEY)],
         "chromium" => vec![("chromium", CHROMIUM_NMH_SUBKEY)],
         "firefox" => vec![("firefox", FIREFOX_NMH_SUBKEY)],
-        _ => vec![("chrome", CHROME_NMH_SUBKEY), ("edge", EDGE_NMH_SUBKEY)],
+        _ => vec![
+            ("chrome", CHROME_NMH_SUBKEY),
+            ("edge", EDGE_NMH_SUBKEY),
+            ("chromium", CHROMIUM_NMH_SUBKEY),
+            ("firefox", FIREFOX_NMH_SUBKEY),
+        ],
     };
 
     let target_os = TargetOs::current();
@@ -795,19 +790,23 @@ fn handle_register_host(
     ))
     .to_string_lossy()
     .to_string();
-    let mut chromium_ids = vec![mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID.to_string()];
-    let requested_id = host_args.extension_id.trim();
-    if !requested_id.is_empty() && !chromium_ids.iter().any(|id| id == requested_id) {
-        chromium_ids.push(requested_id.to_string());
+    let mut combined_ids = vec![host_args.extension_id.trim().to_string()];
+    if !host_args.extra_extension_id.trim().is_empty() {
+        combined_ids.push(host_args.extra_extension_id.trim().to_string());
     }
+    let (chromium_ids, firefox_ids) =
+        mdm_app::autostart::partition_extension_ids(&combined_ids.join(","));
     let chromium_manifest = generate_native_host_manifest(&exe_path, &chromium_ids);
-    let firefox_manifest =
-        generate_firefox_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
+    let firefox_manifest = generate_firefox_native_host_manifest(&exe_path, &firefox_ids);
     let primary_manifest = if host_args.browser == "firefox" {
         firefox_manifest.clone()
     } else {
         chromium_manifest.clone()
     };
+    let firefox_manifest_path = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(mdm_app::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
 
     if host_args.manifest_out.is_some() || (host_args.install && target_os == TargetOs::Windows) {
         if let Some(parent) = manifest_path.parent()
@@ -829,6 +828,20 @@ fn handle_register_host(
             });
             return (10, serde_json::to_string(&err_val).unwrap_or_default());
         }
+        if host_args.install
+            && target_os == TargetOs::Windows
+            && matches!(host_args.browser.as_str(), "all" | "firefox")
+        {
+            let ff_pretty = serde_json::to_string_pretty(&firefox_manifest).unwrap_or_default();
+            if let Err(err) = std::fs::write(&firefox_manifest_path, ff_pretty) {
+                let err_val = serde_json::json!({
+                    "ok": false,
+                    "exit_code": 10,
+                    "error": { "code": "InternalError", "message": err.to_string() }
+                });
+                return (10, serde_json::to_string(&err_val).unwrap_or_default());
+            }
+        }
     }
 
     let payload = if host_args.install {
@@ -836,9 +849,18 @@ fn handle_register_host(
             let abs_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
                 &std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone()),
             );
+            let abs_ff_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&firefox_manifest_path)
+                    .unwrap_or_else(|_| firefox_manifest_path.clone()),
+            );
             let mut results = serde_json::Map::new();
             for (name, subkey) in &win_targets {
-                if let Err(err) = set_native_host_registry_at(subkey, Some(&abs_manifest)) {
+                let target_manifest = if *name == "firefox" {
+                    &abs_ff_manifest
+                } else {
+                    &abs_manifest
+                };
+                if let Err(err) = set_native_host_registry_at(subkey, Some(target_manifest)) {
                     let err_val = serde_json::json!({
                         "ok": false,
                         "exit_code": 10,
@@ -856,6 +878,7 @@ fn handle_register_host(
                 "os": target_os.as_str(),
                 "action": "install",
                 "manifest_path": abs_manifest,
+                "firefox_manifest_path": abs_ff_manifest,
                 "browsers": results,
                 "manifest": primary_manifest,
             })

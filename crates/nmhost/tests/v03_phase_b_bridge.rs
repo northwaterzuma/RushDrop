@@ -555,3 +555,133 @@ fn cookies_sync_requires_auth_validates_netscape_header_and_never_logs_secrets()
     daemon_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_firefox_argv_and_4stage_hmac_handshake_succeeds() {
+    let args = vec![
+        "rushdrop-nmhost".to_string(),
+        "/tmp/com.rushdrop.bridge.firefox.json".to_string(),
+        "extension@rushdrop.app".to_string(),
+    ];
+    let origin = rushdrop_nmhost::resolve_caller_origin_from_args(&args)
+        .expect("Firefox argv must resolve canonical moz-addon origin");
+    assert_eq!(origin, "moz-addon://extension@rushdrop.app/");
+
+    let dir = temp_dir("rushdrop-ff-manifest");
+    let ff_manifest = dir.join("com.rushdrop.bridge.firefox.json");
+    std::fs::write(
+        &ff_manifest,
+        serde_json::to_string_pretty(&json!({
+            "name": "com.rushdrop.bridge",
+            "description": "RushDrop",
+            "path": "/usr/local/bin/rushdrop-nmhost",
+            "type": "stdio",
+            "allowed_extensions": ["extension@rushdrop.app"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let allowed = load_allowed_origins_from_manifest(&ff_manifest);
+    assert!(allowed.contains(&origin), "allowed={:?}", allowed);
+
+    let mut session = NativeHostSession::new(allowed, origin.clone());
+    let neg = send_frame(
+        &mut session,
+        "hello",
+        "ff-neg",
+        "ff-neg",
+        json!({ "stage": "negotiate", "supported_versions": [1] }),
+    );
+    assert_eq!(neg.status, ResponseStatus::Ok, "{:?}", neg.error);
+    assert_eq!(
+        neg.data.as_ref().unwrap()["min_extension_version"].as_str(),
+        Some(rushdrop_nmhost::MIN_EXTENSION_VERSION)
+    );
+    assert!(neg.data.as_ref().unwrap()["host_version"].is_string());
+
+    let enr = send_frame(
+        &mut session,
+        "hello",
+        "ff-enr",
+        "ff-enr",
+        json!({ "stage": "enroll", "supported_versions": [1] }),
+    );
+    assert_eq!(enr.status, ResponseStatus::Ok, "{:?}", enr.error);
+    let inst_id = enr.data.as_ref().unwrap()["registered_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let secret = hex::decode(
+        enr.data.as_ref().unwrap()["enrollment_secret"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let chal = send_frame(
+        &mut session,
+        "hello",
+        "ff-chal",
+        "ff-chal",
+        json!({
+            "stage": "challenge",
+            "supported_versions": [1],
+            "registered_instance_id": inst_id
+        }),
+    );
+    assert_eq!(chal.status, ResponseStatus::Ok, "{:?}", chal.error);
+    let chal_id = chal.data.as_ref().unwrap()["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nonce = chal.data.as_ref().unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let proof = compute_hello_hmac(&secret, 1, &chal_id, &nonce, &origin, &inst_id);
+    let prv = send_frame(
+        &mut session,
+        "hello",
+        "ff-prv",
+        "ff-prv",
+        json!({
+            "stage": "prove",
+            "supported_versions": [1],
+            "registered_instance_id": inst_id,
+            "challenge_id": chal_id,
+            "auth_proof": proof
+        }),
+    );
+    assert_eq!(prv.status, ResponseStatus::Ok, "{:?}", prv.error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_unlisted_firefox_addon_id_rejected() {
+    let args = vec![
+        "rushdrop-nmhost".to_string(),
+        "/tmp/com.rushdrop.bridge.firefox.json".to_string(),
+        "evil@attacker.org".to_string(),
+    ];
+    let origin = rushdrop_nmhost::resolve_caller_origin_from_args(&args)
+        .expect("evil addon id still canonicalizes");
+    assert_eq!(origin, "moz-addon://evil@attacker.org/");
+
+    let mut session = NativeHostSession::new(
+        vec!["moz-addon://extension@rushdrop.app/".to_string()],
+        origin,
+    );
+    let resp = send_frame(
+        &mut session,
+        "hello",
+        "ff-evil",
+        "ff-evil",
+        json!({ "stage": "negotiate", "supported_versions": [1] }),
+    );
+    assert_eq!(resp.status, ResponseStatus::Error);
+    assert_eq!(
+        resp.error.as_ref().unwrap().code,
+        mdm_ipc::ErrorCode::PermissionDenied
+    );
+}

@@ -432,7 +432,7 @@ impl eframe::App for RustCatchDesktopApp {
                         active_count,
                         self.coordinator.tasks.len()
                     ));
-                    if let Some(last) = self.log_lines.last() {
+                    if let Some(last) = self.log_lines.back() {
                         ui.separator();
                         ui.label(format!("最近日志 {}: {}", last.time, last.message));
                     }

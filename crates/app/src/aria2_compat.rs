@@ -969,7 +969,7 @@ impl RustCatchDesktopApp {
                     });
                 }
                 self.queue_running = true;
-                self.persist_state();
+                self.persist_task_upsert(&task_id);
                 Ok(json!(gid))
             }
             "aria2.pause" | "aria2.forcePause" => {
@@ -1027,7 +1027,7 @@ impl RustCatchDesktopApp {
                 // Cancel active attempt first, then remove record ONLY (never delete disk files!).
                 let _ = self.worker.cancel(&tid);
                 self.coordinator.tasks.remove(&tid);
-                self.persist_state();
+                self.persist_task_remove(&tid);
                 Ok(json!(gid))
             }
             "aria2.purgeDownloadResult" => {
@@ -1043,10 +1043,10 @@ impl RustCatchDesktopApp {
                     })
                     .map(|t| t.task_id.clone())
                     .collect();
-                for tid in ids {
-                    self.coordinator.tasks.remove(&tid);
+                for tid in &ids {
+                    self.coordinator.tasks.remove(tid);
                 }
-                self.persist_state();
+                self.persist_tasks_removed(&ids);
                 Ok(json!("OK"))
             }
             _ => Err((-32601, format!("Method '{}' not found", method))),
@@ -1073,7 +1073,7 @@ impl RustCatchDesktopApp {
         if resp.error.is_none() && matches!(op, ControlOp::Resume | ControlOp::Retry) {
             let _ = self.start_task_worker(task_id);
         }
-        self.persist_state();
+        self.persist_task_upsert(task_id);
     }
 
     pub fn drain_aria2_rpc_calls(&mut self) {

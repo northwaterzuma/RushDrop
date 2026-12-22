@@ -15,7 +15,9 @@ use crate::scheduler::{
 use crate::sync::SyncSubscription;
 use mdm_engine::{GrabberRequest, GrabberRunSummary, PeriodicSyncAction, PeriodicSyncOutcome, PeriodicSyncRequest};
 use crate::site_log::{LogRedactor, SiteLogConfig, SiteLogStore};
-use crate::store::{JsonWalStore, PersistedState, StateRepository, reconcile_recovered_state};
+use crate::store::{
+    JsonWalStore, PersistedState, StateRepository, WalEntry, reconcile_recovered_state,
+};
 use crate::task_coordinator::TaskCoordinator;
 use mdm_ipc::{
     CURRENT_SCHEMA_VERSION, CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy,
@@ -24,7 +26,7 @@ use mdm_ipc::{
     sanitize_file_name,
 };
 use mdm_tools::video::extract_youtube_identity;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -168,7 +170,7 @@ pub struct RustCatchDesktopApp {
     pub last_task_id: Option<String>,
     pub worker: WorkerHandle,
     pub worker_events: Receiver<WorkerEvent>,
-    pub log_lines: Vec<LogLine>,
+    pub log_lines: VecDeque<LogLine>,
     pub state_store: Option<JsonWalStore>,
     pub log_store: Arc<SiteLogStore>,
     pub default_max_connections: u8,
@@ -314,7 +316,7 @@ impl Default for RustCatchDesktopApp {
             last_task_id: None,
             worker,
             worker_events,
-            log_lines: Vec::new(),
+            log_lines: VecDeque::new(),
             state_store: None,
             log_store,
             default_max_connections: 8,
@@ -580,7 +582,7 @@ impl RustCatchDesktopApp {
             last_task_id: None,
             worker,
             worker_events,
-            log_lines: Vec::new(),
+            log_lines: VecDeque::new(),
             state_store: Some(state_store.clone()),
             log_store: Arc::clone(&log_store),
             default_max_connections: 8,
@@ -830,7 +832,7 @@ impl RustCatchDesktopApp {
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
             self.log_store.append_daemon("error", "persistence", &msg);
-            self.log_lines.push(LogLine {
+            self.log_lines.push_back(LogLine {
                 time: chrono::Local::now().format("%H:%M:%S").to_string(),
                 level: LogLevel::Error,
                 task_id: "store".to_string(),
@@ -839,17 +841,68 @@ impl RustCatchDesktopApp {
         }
     }
 
+    pub fn persist_tasks_upsert(&mut self, task_ids: &[String]) {
+        let Some(ref store) = self.state_store else {
+            return;
+        };
+        if !store.state_path().exists() || store.should_compact() {
+            self.persist_state();
+            return;
+        }
+        let entries: Vec<WalEntry> = task_ids
+            .iter()
+            .filter_map(|id| self.coordinator.tasks.get(id).cloned())
+            .map(|task| WalEntry::UpsertTask { task })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        if store.append_wal_batch(&entries).is_err() {
+            self.persist_state();
+        }
+    }
+
+    pub fn persist_task_upsert(&mut self, task_id: &str) {
+        self.persist_tasks_upsert(&[task_id.to_string()]);
+    }
+
+    pub fn persist_tasks_removed(&mut self, task_ids: &[String]) {
+        let Some(ref store) = self.state_store else {
+            return;
+        };
+        if !store.state_path().exists() || store.should_compact() {
+            self.persist_state();
+            return;
+        }
+        let entries: Vec<WalEntry> = task_ids
+            .iter()
+            .map(|id| WalEntry::RemoveTask {
+                task_id: id.clone(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        if store.append_wal_batch(&entries).is_err() {
+            self.persist_state();
+        }
+    }
+
+    pub fn persist_task_remove(&mut self, task_id: &str) {
+        self.persist_tasks_removed(&[task_id.to_string()]);
+    }
+
     pub fn push_log(&mut self, level: LogLevel, task_id: &str, message: impl Into<String>) {
         let message = LogRedactor::redact_free_text(&message.into());
-        self.log_lines.push(LogLine {
+        if self.log_lines.len() >= 500 {
+            self.log_lines.pop_front();
+        }
+        self.log_lines.push_back(LogLine {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
             level,
             task_id: task_id.to_string(),
             message: message.clone(),
         });
-        if self.log_lines.len() > 500 {
-            self.log_lines.remove(0);
-        }
         if level != LogLevel::Progress {
             self.status_message = message;
         }
@@ -1078,7 +1131,7 @@ impl RustCatchDesktopApp {
                     changed = true;
                 }
                 if changed {
-                    self.persist_state();
+                    self.persist_task_upsert(&task_id);
                 }
             }
             WorkerEvent::Progress {
@@ -1106,11 +1159,6 @@ impl RustCatchDesktopApp {
                 self.status_message = format!(
                     "下载中 | 全局速度: {}",
                     crate::theme::format_speed(total_speed)
-                );
-                self.push_log(
-                    LogLevel::Progress,
-                    &task_id,
-                    format!("已接收 {} B ({:.1} KB/s)", bytes, (speed_bps as f64) / 1024.0),
                 );
             }
             WorkerEvent::Completed {
@@ -1179,7 +1227,7 @@ impl RustCatchDesktopApp {
                                 );
                             }
                         }
-                        self.persist_state();
+                        self.persist_task_upsert(&task_id);
                     }
                     Err(error) => self.push_log(
                         LogLevel::Error,
@@ -1197,7 +1245,7 @@ impl RustCatchDesktopApp {
                     &task_id,
                     format!("后台进程树已终止 (attempt={})", attempt_id),
                 );
-                self.persist_state();
+                self.persist_task_upsert(&task_id);
             }
             WorkerEvent::Failed {
                 task_id,
@@ -1216,7 +1264,7 @@ impl RustCatchDesktopApp {
                     );
                 }
                 self.push_log(LogLevel::Error, &task_id, message);
-                self.persist_state();
+                self.persist_task_upsert(&task_id);
             }
         }
     }

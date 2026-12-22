@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -260,15 +261,88 @@ pub fn default_data_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("data"))
 }
 
+pub const WAL_COMPACT_THRESHOLD: usize = 512;
+
+#[derive(Debug, Default)]
+struct WalRuntime {
+    schema_verified: bool,
+    wal_file: Option<File>,
+    wal_entries: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct JsonWalStore {
     root_dir: PathBuf,
+    runtime: Arc<Mutex<WalRuntime>>,
 }
 
 impl JsonWalStore {
     pub fn new(root_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&root_dir);
-        Self { root_dir }
+        Self {
+            root_dir,
+            runtime: Arc::new(Mutex::new(WalRuntime::default())),
+        }
+    }
+
+    pub fn should_compact(&self) -> bool {
+        self.runtime
+            .lock()
+            .map(|rt| rt.wal_entries >= WAL_COMPACT_THRESHOLD)
+            .unwrap_or(false)
+    }
+
+    pub fn append_wal_batch(&self, events: &[WalEntry]) -> Result<(), ErrorDetail> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(events.len() * 1024);
+        for ev in events {
+            serde_json::to_writer(&mut buf, ev).map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("WAL serialization failed: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            buf.push(b'\n');
+        }
+
+        let mut rt = self.runtime.lock().unwrap();
+        if rt.wal_file.is_none() {
+            fs::create_dir_all(&self.root_dir).map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("Failed to create data directory: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.wal_path())
+                .map_err(|e| ErrorDetail {
+                    code: ErrorCode::DiskFull,
+                    message: format!("Failed to open WAL: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?;
+            rt.wal_file = Some(f);
+        }
+
+        let wf = rt.wal_file.as_mut().unwrap();
+        wf.write_all(&buf).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to write WAL batch: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        wf.sync_data().map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to sync WAL batch: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        rt.wal_entries += events.len();
+        Ok(())
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -383,6 +457,22 @@ impl JsonWalStore {
             };
             match entry {
                 WalEntry::UpsertTask { task } => {
+                    if let Some(num) = task
+                        .task_id
+                        .strip_prefix("task-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        state.next_task_counter = state.next_task_counter.max(num.saturating_add(1));
+                    }
+                    if let Some(att_num) = task
+                        .attempt_id
+                        .as_deref()
+                        .and_then(|a| a.strip_prefix("att-"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        state.next_attempt_counter =
+                            state.next_attempt_counter.max(att_num.saturating_add(1));
+                    }
                     state.tasks.insert(task.task_id.clone(), task);
                     applied = true;
                 }
@@ -439,6 +529,9 @@ impl StateRepository for JsonWalStore {
             let _ = self.replay_wal(state)?;
         }
 
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.schema_verified = true;
+        }
         Ok(loaded)
     }
 
@@ -462,10 +555,20 @@ impl StateRepository for JsonWalStore {
         })?;
 
         let main_path = self.state_path();
-        Self::check_disk_schema_version(&main_path)?;
+        let need_schema_check = self
+            .runtime
+            .lock()
+            .map(|rt| !rt.schema_verified)
+            .unwrap_or(true);
+        if need_schema_check {
+            Self::check_disk_schema_version(&main_path)?;
+            if let Ok(mut rt) = self.runtime.lock() {
+                rt.schema_verified = true;
+            }
+        }
 
         let tmp_path = self.root_dir.join("state.json.tmp");
-        let serialized = serde_json::to_vec_pretty(state).map_err(|e| ErrorDetail {
+        let serialized = serde_json::to_vec(state).map_err(|e| ErrorDetail {
             code: ErrorCode::InternalError,
             message: format!("State serialization failed: {}", e),
             retryable: false,
@@ -485,7 +588,7 @@ impl StateRepository for JsonWalStore {
                 retryable: false,
                 retry_after_ms: None,
             })?;
-            tf.sync_all().map_err(|e| ErrorDetail {
+            tf.sync_data().map_err(|e| ErrorDetail {
                 code: ErrorCode::InternalError,
                 message: format!("Failed to fsync temp state file: {}", e),
                 retryable: false,
@@ -494,7 +597,7 @@ impl StateRepository for JsonWalStore {
         }
 
         if main_path.exists() {
-            let _ = fs::copy(&main_path, self.backup_path());
+            let _ = Self::rename_with_retry(&main_path, &self.backup_path());
         }
 
         Self::rename_with_retry(&tmp_path, &main_path).map_err(|e| ErrorDetail {
@@ -508,50 +611,23 @@ impl StateRepository for JsonWalStore {
             let _ = dir.sync_all();
         }
 
-        let wal = self.wal_path();
-        if wal.exists() {
-            let _ = File::create(&wal);
+        if let Ok(mut rt) = self.runtime.lock() {
+            if let Some(ref mut wf) = rt.wal_file {
+                let _ = wf.set_len(0);
+            } else {
+                let wal = self.wal_path();
+                if wal.exists() {
+                    let _ = File::create(&wal);
+                }
+            }
+            rt.wal_entries = 0;
         }
 
         Ok(())
     }
 
     fn append_wal_event(&self, event: &WalEntry) -> Result<(), ErrorDetail> {
-        fs::create_dir_all(&self.root_dir).map_err(|e| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("Failed to create data directory: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        let line = serde_json::to_string(event).map_err(|e| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("WAL serialization failed: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.wal_path())
-            .map_err(|e| ErrorDetail {
-                code: ErrorCode::DiskFull,
-                message: format!("Failed to open WAL: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-        writeln!(f, "{}", line).map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to write WAL: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        f.sync_all().map_err(|e| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("Failed to sync WAL: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        Ok(())
+        self.append_wal_batch(std::slice::from_ref(event))
     }
 }
 

@@ -810,7 +810,7 @@ impl RustCatchDesktopApp {
             }
             self.queue_running = true;
         }
-        self.persist_state();
+        self.persist_task_upsert(&task_id);
 
         let (snap, resolved_cat) = match self.coordinator.tasks.get(&task_id) {
             Some(t) => (Some(t.to_snapshot()), Some(t.category.clone())),
@@ -969,7 +969,8 @@ impl RustCatchDesktopApp {
                 updated.push(task.to_snapshot());
             }
         }
-        self.persist_state();
+        let changed_ids: Vec<String> = updated.iter().map(|s| s.task_id.clone()).collect();
+        self.persist_tasks_upsert(&changed_ids);
         IpcResponse::ok(serde_json::json!({
             "operation": label,
             "updated": updated,
@@ -1005,8 +1006,9 @@ impl RustCatchDesktopApp {
             task.output.queue_id = Some(q.trim().to_string());
         }
         task.revision += 1;
+        let tid_owned = task.task_id.clone();
         let snap = task.to_snapshot();
-        self.persist_state();
+        self.persist_task_upsert(&tid_owned);
         IpcResponse::ok(serde_json::json!({ "snapshot": snap }))
     }
 
@@ -1032,7 +1034,7 @@ impl RustCatchDesktopApp {
             return err_response(err);
         }
         self.selected_task_ids.retain(|id| id != task_id);
-        self.persist_state();
+        self.persist_task_remove(task_id);
         IpcResponse::ok(serde_json::json!({
             "removed_task_id": task_id,
             "files_deleted": false,
@@ -1090,7 +1092,7 @@ impl RustCatchDesktopApp {
             return err_response(err);
         }
         self.selected_task_ids.retain(|id| id != task_id);
-        self.persist_state();
+        self.persist_task_remove(task_id);
         IpcResponse::ok(serde_json::json!({
             "removed_task_id": task_id,
             "deleted_paths": deleted_paths,

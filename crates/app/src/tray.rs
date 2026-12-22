@@ -125,6 +125,7 @@ mod win_tray {
         fn GetCurrentThreadId() -> u32;
     }
 
+    #[allow(clashing_extern_declarations)]
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;

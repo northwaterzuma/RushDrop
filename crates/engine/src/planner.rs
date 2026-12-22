@@ -2,6 +2,8 @@ use mdm_ipc::{ErrorCode, ErrorDetail};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_WORK_BLOCK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+pub const MIN_RESCUE_EVICT_BYTES: u64 = 256 * 1024; // 256 KiB
+pub const MIN_RESCUE_MEDIAN_BPS: u64 = 65_536; // 64 KiB/s
 
 fn default_min_block_bytes() -> u64 {
     MIN_WORK_BLOCK_BYTES
@@ -31,6 +33,16 @@ pub struct SegmentLease {
     pub committed_offset: u64,
     pub end: u64,
     pub active_worker: Option<String>,
+    #[serde(skip)]
+    pub recent_speed_bps: u64,
+    #[serde(skip)]
+    pub slow_since_elapsed_ms: Option<u64>,
+    #[serde(skip)]
+    pub last_speed_sample_offset: u64,
+    #[serde(skip)]
+    pub last_speed_sample_ms: u64,
+    #[serde(skip)]
+    pub endgame_shadow_worker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +84,11 @@ impl SegmentPlanner {
                 committed_offset: cursor,
                 end,
                 active_worker: None,
+                recent_speed_bps: 0,
+                slow_since_elapsed_ms: None,
+                last_speed_sample_offset: cursor,
+                last_speed_sample_ms: 0,
+                endgame_shadow_worker: None,
             });
             cursor = end;
         }
@@ -155,6 +172,11 @@ impl SegmentPlanner {
                 committed_offset: iv.end,
                 end: iv.end,
                 active_worker: None,
+                recent_speed_bps: 0,
+                slow_since_elapsed_ms: None,
+                last_speed_sample_offset: iv.end,
+                last_speed_sample_ms: 0,
+                endgame_shadow_worker: None,
             });
         }
 
@@ -178,6 +200,11 @@ impl SegmentPlanner {
                     committed_offset: pos,
                     end,
                     active_worker: None,
+                    recent_speed_bps: 0,
+                    slow_since_elapsed_ms: None,
+                    last_speed_sample_offset: pos,
+                    last_speed_sample_ms: 0,
+                    endgame_shadow_worker: None,
                 });
                 pos = end;
             }
@@ -224,11 +251,53 @@ impl SegmentPlanner {
         seg.committed_offset = new_offset;
         if seg.committed_offset == seg.end {
             seg.active_worker = None;
+            seg.slow_since_elapsed_ms = None;
+            seg.endgame_shadow_worker = None;
         }
         Ok(())
     }
 
-    /// Leases the next incomplete unassigned segment, or dynamically splits the largest remaining tail.
+    /// Commits progress only if `worker_id` still owns the segment and `generation` matches.
+    pub fn commit_progress_by_worker(
+        &mut self,
+        worker_id: &str,
+        segment_id: u32,
+        generation: u64,
+        new_offset: u64,
+    ) -> Result<(), ErrorDetail> {
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| s.segment_id == segment_id)
+            .ok_or_else(|| ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: "Unknown segment_id".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        if seg.active_worker.as_deref() != Some(worker_id) {
+            return Err(ErrorDetail {
+                code: ErrorCode::RevisionConflict,
+                message: format!("Segment {} reassigned away from {}", segment_id, worker_id),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        self.commit_progress(segment_id, generation, new_offset)
+    }
+
+    pub fn segment_owner(&self, segment_id: u32) -> Option<&str> {
+        self.segments
+            .iter()
+            .find(|s| s.segment_id == segment_id)
+            .and_then(|s| s.active_worker.as_deref())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.segments.iter().all(|s| s.committed_offset >= s.end)
+    }
+
+    /// Leases the next incomplete unassigned segment, or dynamically splits the highest-ETA tail.
     pub fn next_unassigned_segment(&mut self, worker_id: &str) -> Option<SegmentLease> {
         if let Some(seg) = self
             .segments
@@ -236,15 +305,231 @@ impl SegmentPlanner {
             .find(|s| s.committed_offset < s.end && s.active_worker.is_none())
         {
             seg.active_worker = Some(worker_id.to_string());
+            seg.slow_since_elapsed_ms = None;
+            seg.last_speed_sample_offset = seg.committed_offset;
             return Some(seg.clone());
         }
-        self.split_largest_tail_with_min(worker_id.to_string(), self.min_block_bytes)
+        self.split_highest_eta_tail(worker_id.to_string(), self.min_block_bytes)
     }
 
     pub fn release_worker(&mut self, segment_id: u32, worker_id: &str) {
         if let Some(seg) = self.segments.iter_mut().find(|s| s.segment_id == segment_id) {
             if seg.active_worker.as_deref() == Some(worker_id) {
                 seg.active_worker = None;
+                seg.slow_since_elapsed_ms = None;
+            }
+        }
+    }
+
+    /// Updates smoothed per-segment byte/sec speed samples from committed offsets.
+    pub fn sample_segment_speeds(&mut self, now_elapsed_ms: u64) {
+        for seg in &mut self.segments {
+            if seg.active_worker.is_none() || seg.committed_offset >= seg.end {
+                continue;
+            }
+            if seg.last_speed_sample_ms == 0 {
+                seg.last_speed_sample_ms = now_elapsed_ms;
+                seg.last_speed_sample_offset = seg.committed_offset;
+                continue;
+            }
+            let dt_ms = now_elapsed_ms.saturating_sub(seg.last_speed_sample_ms);
+            if dt_ms == 0 {
+                continue;
+            }
+            let delta = seg
+                .committed_offset
+                .saturating_sub(seg.last_speed_sample_offset);
+            let inst_bps = ((delta as u128 * 1000) / dt_ms as u128) as u64;
+            seg.recent_speed_bps = if seg.recent_speed_bps == 0 {
+                inst_bps
+            } else {
+                (seg.recent_speed_bps * 3 + inst_bps) / 4
+            };
+            seg.last_speed_sample_offset = seg.committed_offset;
+            seg.last_speed_sample_ms = now_elapsed_ms;
+        }
+    }
+
+    /// Splits the incomplete segment with highest ETA (or largest remaining bytes if unsampled).
+    pub fn split_highest_eta_tail(
+        &mut self,
+        new_worker_id: String,
+        min_block: u64,
+    ) -> Option<SegmentLease> {
+        let min_split = min_block.saturating_mul(2);
+        let best_idx = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let rem = s.end.saturating_sub(s.committed_offset);
+                if rem < min_split {
+                    return None;
+                }
+                let score = if s.recent_speed_bps > 0 {
+                    (rem as u128 * 1_000_000) / (s.recent_speed_bps as u128)
+                } else {
+                    rem as u128
+                };
+                Some((i, score))
+            })
+            .max_by_key(|(_, score)| *score)
+            .map(|(i, _)| i)?;
+
+        let new_seg_id = self.segments.len() as u32;
+        let generation = self.next_generation;
+        self.next_generation += 2;
+
+        let seg = &mut self.segments[best_idx];
+        let remaining = seg.end.saturating_sub(seg.committed_offset);
+        let mid = seg.committed_offset + remaining / 2;
+        let old_end = seg.end;
+        seg.end = mid;
+        seg.generation = generation;
+        seg.slow_since_elapsed_ms = None;
+
+        let new_lease = SegmentLease {
+            segment_id: new_seg_id,
+            generation: generation + 1,
+            start: mid,
+            committed_offset: mid,
+            end: old_end,
+            active_worker: Some(new_worker_id),
+            recent_speed_bps: 0,
+            slow_since_elapsed_ms: None,
+            last_speed_sample_offset: mid,
+            last_speed_sample_ms: 0,
+            endgame_shadow_worker: None,
+        };
+        self.segments.push(new_lease.clone());
+        Some(new_lease)
+    }
+
+    /// Detects a chronically slow active segment (< 30% of median speed for >= `grace_ms`) and
+    /// either splits its tail or evicts and transfers ownership to `rescuer_worker_id`.
+    pub fn rescue_slow_segment(
+        &mut self,
+        rescuer_worker_id: String,
+        now_elapsed_ms: u64,
+        grace_ms: u64,
+        min_block: u64,
+    ) -> Option<SegmentLease> {
+        let mut speeds: Vec<u64> = self
+            .segments
+            .iter()
+            .filter(|s| s.active_worker.is_some() && s.committed_offset < s.end)
+            .map(|s| s.recent_speed_bps)
+            .collect();
+        if speeds.len() < 2 {
+            return None;
+        }
+        speeds.sort_unstable();
+        let median_bps = speeds[speeds.len() / 2];
+        if median_bps < MIN_RESCUE_MEDIAN_BPS {
+            return None;
+        }
+        let threshold_bps = median_bps.saturating_mul(3) / 10;
+
+        let mut candidate: Option<(usize, u128)> = None;
+        for (i, seg) in self.segments.iter_mut().enumerate() {
+            if seg.active_worker.is_none() || seg.committed_offset >= seg.end {
+                seg.slow_since_elapsed_ms = None;
+                continue;
+            }
+            if seg.recent_speed_bps < threshold_bps {
+                let since = *seg.slow_since_elapsed_ms.get_or_insert(now_elapsed_ms);
+                if now_elapsed_ms.saturating_sub(since) >= grace_ms {
+                    let rem = seg.end.saturating_sub(seg.committed_offset);
+                    if rem >= MIN_RESCUE_EVICT_BYTES {
+                        let eta_score = (rem as u128 * 1_000_000) / (seg.recent_speed_bps.max(1) as u128);
+                        if candidate.map_or(true, |(_, best)| eta_score > best) {
+                            candidate = Some((i, eta_score));
+                        }
+                    }
+                }
+            } else {
+                seg.slow_since_elapsed_ms = None;
+            }
+        }
+
+        let (idx, _) = candidate?;
+        let rem = self.segments[idx]
+            .end
+            .saturating_sub(self.segments[idx].committed_offset);
+        if rem >= min_block.saturating_mul(2) {
+            let new_seg_id = self.segments.len() as u32;
+            let generation = self.next_generation;
+            self.next_generation += 2;
+            let seg = &mut self.segments[idx];
+            let mid = seg.committed_offset + rem / 2;
+            let old_end = seg.end;
+            seg.end = mid;
+            seg.generation = generation;
+            seg.slow_since_elapsed_ms = None;
+            let new_lease = SegmentLease {
+                segment_id: new_seg_id,
+                generation: generation + 1,
+                start: mid,
+                committed_offset: mid,
+                end: old_end,
+                active_worker: Some(rescuer_worker_id),
+                recent_speed_bps: 0,
+                slow_since_elapsed_ms: None,
+                last_speed_sample_offset: mid,
+                last_speed_sample_ms: now_elapsed_ms,
+                endgame_shadow_worker: None,
+            };
+            self.segments.push(new_lease.clone());
+            Some(new_lease)
+        } else {
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            let seg = &mut self.segments[idx];
+            seg.generation = generation;
+            seg.active_worker = Some(rescuer_worker_id);
+            seg.slow_since_elapsed_ms = None;
+            seg.recent_speed_bps = 0;
+            seg.last_speed_sample_offset = seg.committed_offset;
+            seg.last_speed_sample_ms = now_elapsed_ms;
+            seg.endgame_shadow_worker = None;
+            Some(seg.clone())
+        }
+    }
+
+    /// Acquires a single endgame shadow lease when only 1 incomplete segment remains and its
+    /// remaining tail is `<= min_block`.
+    pub fn try_acquire_endgame_shadow(
+        &mut self,
+        shadow_worker_id: String,
+        min_block: u64,
+    ) -> Option<SegmentLease> {
+        let mut incomplete_idx = None;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.committed_offset < seg.end {
+                if incomplete_idx.is_some() {
+                    return None;
+                }
+                incomplete_idx = Some(i);
+            }
+        }
+        let idx = incomplete_idx?;
+        let seg = &mut self.segments[idx];
+        let rem = seg.end.saturating_sub(seg.committed_offset);
+        if rem == 0
+            || rem > min_block
+            || seg.active_worker.is_none()
+            || seg.endgame_shadow_worker.is_some()
+        {
+            return None;
+        }
+        seg.endgame_shadow_worker = Some(shadow_worker_id);
+        Some(seg.clone())
+    }
+
+    pub fn release_endgame_shadow(&mut self, segment_id: u32, shadow_worker_id: &str) {
+        if let Some(seg) = self.segments.iter_mut().find(|s| s.segment_id == segment_id) {
+            if seg.endgame_shadow_worker.as_deref() == Some(shadow_worker_id) {
+                seg.endgame_shadow_worker = None;
             }
         }
     }
@@ -305,6 +590,11 @@ impl SegmentPlanner {
             committed_offset: mid,
             end: old_end,
             active_worker: Some(new_worker_id),
+            recent_speed_bps: 0,
+            slow_since_elapsed_ms: None,
+            last_speed_sample_offset: mid,
+            last_speed_sample_ms: 0,
+            endgame_shadow_worker: None,
         };
         self.segments.push(new_lease.clone());
         Some(new_lease)

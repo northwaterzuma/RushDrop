@@ -29,6 +29,8 @@ use url::Url;
 const MAX_REDIRECTS: usize = 10;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_SLOW_RESCUE_GRACE_MS: u64 = 8_000;
+const SUPERVISOR_TICK_MS: u64 = 250;
 pub const DEFAULT_CONNECTIVITY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// Normalizes a configured network mode string to `system`, `manual`, or `direct`.
@@ -141,6 +143,8 @@ pub struct TransferConfig {
     pub proxy_url: Option<String>,
     pub expected_sha256: Option<String>,
     pub checkpoint_interval_bytes: u64,
+    pub slow_rescue_grace_ms: u64,
+    pub enable_endgame: bool,
 }
 
 impl TransferConfig {
@@ -163,6 +167,8 @@ impl TransferConfig {
             proxy_url: None,
             expected_sha256: None,
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL_BYTES,
+            slow_rescue_grace_ms: DEFAULT_SLOW_RESCUE_GRACE_MS,
+            enable_endgame: true,
         }
     }
 
@@ -1005,6 +1011,7 @@ async fn write_chunk_rate_limited(
 
 async fn run_segment_worker<P, F>(
     worker_id: String,
+    preassigned_lease: Option<crate::planner::SegmentLease>,
     client: reqwest::Client,
     effective_url: String,
     forward_creds: bool,
@@ -1022,9 +1029,14 @@ where
 {
     let has_proxy = config.effective_proxy_url().is_some();
     let mut downgraded_single_stream = false;
+    let mut pending_lease = preassigned_lease;
 
     loop {
         if cancel_flag.load(Ordering::Acquire) {
+            if let Some(lease) = pending_lease.take() {
+                let mut rt = runtime.lock().unwrap();
+                rt.planner.release_worker(lease.segment_id, &worker_id);
+            }
             return Err(ErrorDetail {
                 code: ErrorCode::Cancelled,
                 message: "Download paused or cancelled".to_string(),
@@ -1035,7 +1047,11 @@ where
 
         let (lease, baseline_validator, part_path, has_nonzero) = {
             let mut rt = runtime.lock().unwrap();
-            let Some(lease) = rt.planner.next_unassigned_segment(&worker_id) else {
+            let next_lease = match pending_lease.take() {
+                Some(l) => Some(l),
+                None => rt.planner.next_unassigned_segment(&worker_id),
+            };
+            let Some(lease) = next_lease else {
                 break;
             };
             rt.active_workers += 1;
@@ -1204,6 +1220,10 @@ where
 
             if !downgraded_single_stream {
                 let rt = runtime.lock().unwrap();
+                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
+                    split_aborted = true;
+                    break;
+                }
                 if let Some((latest_gen, _, latest_end)) =
                     rt.planner.segment_bounds(lease.segment_id)
                 {
@@ -1225,6 +1245,14 @@ where
                 (chunk.len() as u64).min(rem) as usize
             };
 
+            if !downgraded_single_stream {
+                let rt = runtime.lock().unwrap();
+                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
+                    split_aborted = true;
+                    break;
+                }
+            }
+
             write_chunk_rate_limited(
                 &mut part_file,
                 &mut write_offset,
@@ -1239,24 +1267,30 @@ where
                 let mut need_checkpoint = false;
                 {
                     let mut rt = runtime.lock().unwrap();
-                    match rt.planner.commit_progress(
+                    match rt.planner.commit_progress_by_worker(
+                        &worker_id,
                         lease.segment_id,
                         seg_gen,
                         write_offset,
                     ) {
                         Ok(()) => {}
                         Err(e) if e.code == ErrorCode::RevisionConflict => {
-                            if let Some((new_gen, _, new_end)) =
-                                rt.planner.segment_bounds(lease.segment_id)
+                            if rt.planner.segment_owner(lease.segment_id) == Some(worker_id.as_str())
                             {
-                                seg_gen = new_gen;
-                                target_end = new_end;
-                                let clamped = write_offset.min(target_end);
-                                let _ = rt.planner.commit_progress(
-                                    lease.segment_id,
-                                    seg_gen,
-                                    clamped,
-                                );
+                                if let Some((new_gen, _, new_end)) =
+                                    rt.planner.segment_bounds(lease.segment_id)
+                                {
+                                    seg_gen = new_gen;
+                                    target_end = new_end;
+                                    if write_offset <= target_end {
+                                        let _ = rt.planner.commit_progress_by_worker(
+                                            &worker_id,
+                                            lease.segment_id,
+                                            seg_gen,
+                                            write_offset,
+                                        );
+                                    }
+                                }
                             }
                             split_aborted = true;
                         }
@@ -1339,6 +1373,224 @@ where
     }
 
     Ok(downgraded_single_stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_endgame_shadow_worker<P, F>(
+    shadow_worker_id: String,
+    lease: crate::planner::SegmentLease,
+    client: reqwest::Client,
+    effective_url: String,
+    forward_creds: bool,
+    url_creds: Option<(String, String)>,
+    config: TransferConfig,
+    limiter: SharedRateLimiter,
+    cancel_flag: Arc<AtomicBool>,
+    runtime: Arc<Mutex<PlannerRuntime>>,
+    on_progress: Arc<P>,
+    on_dialogue: Arc<F>,
+) -> Result<bool, ErrorDetail>
+where
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+    F: Fn(HttpDialogueRecord) + Send + Sync + 'static,
+{
+    struct ShadowGuard {
+        seg_id: u32,
+        wid: String,
+        rt: Arc<Mutex<PlannerRuntime>>,
+    }
+    impl Drop for ShadowGuard {
+        fn drop(&mut self) {
+            if let Ok(mut rt) = self.rt.lock() {
+                rt.planner.release_endgame_shadow(self.seg_id, &self.wid);
+            }
+        }
+    }
+    let _guard = ShadowGuard {
+        seg_id: lease.segment_id,
+        wid: shadow_worker_id.clone(),
+        rt: Arc::clone(&runtime),
+    };
+
+    let req_start = lease.committed_offset;
+    let target_end = lease.end;
+    if req_start >= target_end {
+        return Ok(false);
+    }
+    let expected_len = (target_end - req_start) as usize;
+    let has_proxy = config.effective_proxy_url().is_some();
+    let (baseline_validator, part_path, has_nonzero) = {
+        let rt = runtime.lock().unwrap();
+        (
+            rt.validator.clone(),
+            rt.part_path.clone(),
+            rt.planner.has_committed_nonzero_segments(),
+        )
+    };
+
+    let range_hdr = format!("bytes={}-{}", req_start, target_end - 1);
+    let if_range = baseline_validator.if_range_header().map(str::to_string);
+    let Ok((mut resp, _url, _creds)) = send_with_redirects(
+        &client,
+        reqwest::Method::GET,
+        &effective_url,
+        &config.extra_headers,
+        forward_creds,
+        url_creds.as_ref(),
+        Some(&range_hdr),
+        if_range.as_deref(),
+        Some(lease.segment_id),
+        has_proxy,
+        on_dialogue.as_ref(),
+    )
+    .await
+    else {
+        // Shadow failure must not abort a healthy primary worker.
+        return Ok(false);
+    };
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    if status != 206 {
+        return Ok(false);
+    }
+    let total_from_cr = header_str(&headers, "content-range")
+        .and_then(|h| parse_content_range(h).ok())
+        .and_then(|cr| cr.total)
+        .or(baseline_validator.total_bytes);
+    let resp_validator = SourceValidator::from_headers(
+        header_str(&headers, "etag"),
+        header_str(&headers, "last-modified"),
+        total_from_cr,
+        header_str(&headers, "content-encoding"),
+    );
+    let cr_len = header_str(&headers, "content-range")
+        .and_then(|h| parse_content_range(h).ok())
+        .and_then(|cr| match (cr.start, cr.end) {
+            (Some(s), Some(e)) => Some(e - s + 1),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if !matches!(
+        evaluate_range_response(
+            status,
+            req_start,
+            target_end,
+            header_str(&headers, "content-range"),
+            cr_len,
+            &baseline_validator,
+            &resp_validator,
+            has_nonzero,
+            false,
+        ),
+        Ok(RangeResponseDecision::WritePartial { .. })
+    ) {
+        return Ok(false);
+    }
+
+    let mut buf = Vec::with_capacity(expected_len);
+    while buf.len() < expected_len {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        {
+            let rt = runtime.lock().unwrap();
+            let Some((_, committed, end)) = rt.planner.segment_bounds(lease.segment_id) else {
+                return Ok(false);
+            };
+            if committed >= end || end != target_end {
+                return Ok(false);
+            }
+        }
+        let Ok(Some(chunk)) = resp.chunk().await else {
+            break;
+        };
+        let remaining = expected_len - buf.len();
+        let take = chunk.len().min(remaining);
+        let mut pos = 0usize;
+        while pos < take {
+            let granted = acquire_rate_budget(&limiter, take - pos, &cancel_flag).await?;
+            buf.extend_from_slice(&chunk[pos..pos + granted]);
+            pos += granted;
+        }
+    }
+    if buf.len() != expected_len {
+        return Ok(false);
+    }
+
+    let emit_progress = {
+        let mut rt = runtime.lock().unwrap();
+        let Some(seg_idx) = rt
+            .planner
+            .segments
+            .iter()
+            .position(|s| s.segment_id == lease.segment_id)
+        else {
+            return Ok(false);
+        };
+        let (committed, end) = (
+            rt.planner.segments[seg_idx].committed_offset,
+            rt.planner.segments[seg_idx].end,
+        );
+        if committed >= end || end != target_end || committed < req_start {
+            return Ok(false);
+        }
+        let tail_start = (committed - req_start) as usize;
+        let tail = &buf[tail_start..];
+        let mut part_file = OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to open part file for endgame commit: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        part_file
+            .seek(SeekFrom::Start(committed))
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to seek part file for endgame commit: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        part_file.write_all(tail).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to write endgame tail: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        part_file.flush().map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to flush endgame tail: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+
+        let new_gen = rt.planner.next_generation;
+        rt.planner.next_generation += 1;
+        let seg = &mut rt.planner.segments[seg_idx];
+        seg.generation = new_gen;
+        seg.committed_offset = target_end;
+        seg.active_worker = None;
+        seg.endgame_shadow_worker = None;
+        seg.slow_since_elapsed_ms = None;
+
+        let committed_total = rt.planner.total_committed_bytes();
+        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+        let delta = committed_total.saturating_sub(rt.resumed_from_bytes);
+        let speed_bps = ((delta as f64) / elapsed) as u64;
+        Some(TransferProgress {
+            bytes_received: committed_total,
+            total_bytes: rt.validator.total_bytes,
+            speed_bps,
+            active_segments: rt.active_workers,
+        })
+    };
+    if let Some(p) = emit_progress {
+        on_progress(p);
+    }
+    Ok(false)
 }
 
 async fn run_single_stream<P, F>(
@@ -1680,6 +1932,7 @@ where
     }
 
     let worker_count = (config.max_connections.clamp(1, 16) as usize).min(planner.segments.len().max(1));
+    let max_pool_workers = config.max_connections.clamp(1, 16) as usize;
     let runtime = Arc::new(Mutex::new(PlannerRuntime {
         planner,
         validator: probe.validator.clone(),
@@ -1697,8 +1950,10 @@ where
     }));
 
     let mut join_set = JoinSet::new();
-    for idx in 0..worker_count {
-        let wid = format!("w-{}", idx);
+    let mut worker_seq = 0usize;
+    let spawn_segment = |js: &mut JoinSet<Result<bool, ErrorDetail>>,
+                         wid: String,
+                         preassigned: Option<crate::planner::SegmentLease>| {
         let c = client.clone();
         let eff = probe.effective_url.clone();
         let cfg = config.clone();
@@ -1708,9 +1963,10 @@ where
         let prog = Arc::clone(&on_progress);
         let dlg = Arc::clone(&on_dialogue);
         let uc = probe.url_credentials.clone();
-        join_set.spawn(async move {
+        js.spawn(async move {
             run_segment_worker(
                 wid,
+                preassigned,
                 c,
                 eff,
                 probe.forward_credentials,
@@ -1724,30 +1980,164 @@ where
             )
             .await
         });
+    };
+
+    for _ in 0..worker_count {
+        let wid = format!("w-{}", worker_seq);
+        worker_seq += 1;
+        spawn_segment(&mut join_set, wid, None);
     }
 
     let mut first_error: Option<ErrorDetail> = None;
     let mut used_multi = worker_count > 1;
-    while let Some(res) = join_set.join_next().await {
-        match res {
-            Ok(Ok(downgraded)) => {
-                if downgraded {
-                    used_multi = false;
-                }
+    let mut tick = tokio::time::interval(Duration::from_millis(SUPERVISOR_TICK_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+
+    let try_spawn_rescue_or_endgame =
+        |js: &mut JoinSet<Result<bool, ErrorDetail>>,
+         seq: &mut usize,
+         used_multi_flag: &mut bool| {
+            if js.len() >= max_pool_workers || !probe.supports_range {
+                return;
             }
-            Ok(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
+            let elapsed_ms = {
+                let rt = runtime.lock().unwrap();
+                rt.started_at.elapsed().as_millis() as u64
+            };
+            let rescue_lease = {
+                let mut rt = runtime.lock().unwrap();
+                if rt.planner.is_complete() {
+                    return;
                 }
+                let wid = format!("rescue-{}", *seq);
+                rt.planner
+                    .rescue_slow_segment(
+                        wid,
+                        elapsed_ms,
+                        config.slow_rescue_grace_ms,
+                        config.min_block_bytes,
+                    )
+                    .map(|l| (l.active_worker.clone().unwrap(), l))
+            };
+            if let Some((wid, lease)) = rescue_lease {
+                *seq += 1;
+                *used_multi_flag = true;
+                spawn_segment(js, wid, Some(lease));
+                return;
             }
-            Err(join_err) => {
-                if first_error.is_none() {
-                    first_error = Some(ErrorDetail {
-                        code: ErrorCode::InternalError,
-                        message: format!("Segment worker panicked: {}", join_err),
-                        retryable: false,
-                        retry_after_ms: None,
+            if config.enable_endgame {
+                let shadow_opt = {
+                    let mut rt = runtime.lock().unwrap();
+                    if rt.planner.is_complete() {
+                        return;
+                    }
+                    let swid = format!("shadow-{}", *seq);
+                    rt.planner
+                        .try_acquire_endgame_shadow(swid.clone(), config.min_block_bytes)
+                        .map(|l| (swid, l))
+                };
+                if let Some((swid, lease)) = shadow_opt {
+                    *seq += 1;
+                    let c = client.clone();
+                    let eff = probe.effective_url.clone();
+                    let cfg = config.clone();
+                    let lim = limiter.clone();
+                    let cf = Arc::clone(&cancel_flag);
+                    let rt = Arc::clone(&runtime);
+                    let prog = Arc::clone(&on_progress);
+                    let dlg = Arc::clone(&on_dialogue);
+                    let uc = probe.url_credentials.clone();
+                    js.spawn(async move {
+                        run_endgame_shadow_worker(
+                            swid,
+                            lease,
+                            c,
+                            eff,
+                            probe.forward_credentials,
+                            uc,
+                            cfg,
+                            lim,
+                            cf,
+                            rt,
+                            prog,
+                            dlg,
+                        )
+                        .await
                     });
+                }
+            }
+        };
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) && first_error.is_none() {
+            first_error = Some(ErrorDetail {
+                code: ErrorCode::Cancelled,
+                message: "Download paused or cancelled".to_string(),
+                retryable: true,
+                retry_after_ms: None,
+            });
+            join_set.abort_all();
+            break;
+        }
+        {
+            let rt = runtime.lock().unwrap();
+            if rt.planner.is_complete() {
+                join_set.abort_all();
+                break;
+            }
+        }
+        if join_set.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            res = join_set.join_next() => {
+                match res {
+                    Some(Ok(Ok(downgraded))) => {
+                        if downgraded {
+                            used_multi = false;
+                        }
+                        if runtime.lock().unwrap().planner.is_complete() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        if first_error.is_none() {
+                            try_spawn_rescue_or_endgame(&mut join_set, &mut worker_seq, &mut used_multi);
+                        }
+                    }
+                    Some(Ok(Err(err))) => {
+                        if !runtime.lock().unwrap().planner.is_complete() && first_error.is_none() {
+                            first_error = Some(err);
+                            join_set.abort_all();
+                            break;
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        if !join_err.is_cancelled() && !runtime.lock().unwrap().planner.is_complete() && first_error.is_none() {
+                            first_error = Some(ErrorDetail {
+                                code: ErrorCode::InternalError,
+                                message: format!("Segment worker panicked: {}", join_err),
+                                retryable: false,
+                                retry_after_ms: None,
+                            });
+                            join_set.abort_all();
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tick.tick() => {
+                let elapsed_ms = {
+                    let mut rt = runtime.lock().unwrap();
+                    let ms = rt.started_at.elapsed().as_millis() as u64;
+                    rt.planner.sample_segment_speeds(ms);
+                    ms
+                };
+                let _ = elapsed_ms;
+                if first_error.is_none() {
+                    try_spawn_rescue_or_endgame(&mut join_set, &mut worker_seq, &mut used_multi);
                 }
             }
         }

@@ -538,7 +538,7 @@ impl RustCatchDesktopApp {
             );
         }
         let parsed = match url::Url::parse(raw_url) {
-            Ok(u) if matches!(u.scheme(), "http" | "https" | "ftp" | "ftps") => u,
+            Ok(u) if matches!(u.scheme(), "http" | "https" | "ftp" | "ftps" | "magnet") => u,
             Ok(u) if u.scheme().eq_ignore_ascii_case("sftp") => {
                 return IpcResponse::err(
                     2,
@@ -551,7 +551,7 @@ impl RustCatchDesktopApp {
                     2,
                     ErrorCode::InvalidRequest,
                     format!(
-                        "Unsupported URL scheme '{}' (only http/https/ftp/ftps supported)",
+                        "Unsupported URL scheme '{}' (only http/https/ftp/ftps/magnet supported)",
                         u.scheme()
                     ),
                 );
@@ -560,7 +560,7 @@ impl RustCatchDesktopApp {
                 return IpcResponse::err(
                     2,
                     ErrorCode::InvalidRequest,
-                    "Invalid URL (only http/https/ftp/ftps supported)",
+                    "Invalid URL (only http/https/ftp/ftps/magnet supported)",
                 );
             }
         };
@@ -616,6 +616,9 @@ impl RustCatchDesktopApp {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
+                if parsed.scheme().eq_ignore_ascii_case("magnet") {
+                    return "magnet_download.torrent".to_string();
+                }
                 let mut base =
                     infer_filename_for_url(&parsed, media_id.as_deref(), is_media_site);
                 if audio_only && let Some((stem, _)) = base.rsplit_once('.') {
@@ -644,7 +647,13 @@ impl RustCatchDesktopApp {
             .unwrap_or("main")
             .to_string();
 
-        let source = if routed_engine == "huggingface" {
+        let source = if routed_engine == "bittorrent" {
+            SourceSpec::BitTorrent {
+                source: raw_url.to_string(),
+                seed_ratio_limit: Some(0.0),
+                max_upload_bps: Some(0),
+            }
+        } else if routed_engine == "huggingface" {
             let Some(target) = mdm_tools::parse_hf_target(raw_url, &self.hf_endpoint) else {
                 return IpcResponse::err(
                     2,
@@ -2572,6 +2581,9 @@ impl RustCatchDesktopApp {
             "task_count": self.coordinator.tasks.len(),
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "platform": crate::autostart::detect_platform_capabilities(),
+            "compiled_features": {
+                "bittorrent": cfg!(feature = "bittorrent"),
+            },
             "secrets_redacted": true,
         }))
     }

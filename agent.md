@@ -54,6 +54,7 @@
   - **支持协议与认证**：
     - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
     - `ftp://` / `ftps://`：原生 FTP/FTPS 引擎支持 `EPSV`/`PASV`、`FEAT` 协商、`USER`/`PASS` 脱敏、`MDTM`/`SIZE` + `REST` 断点续传（服务端文件变更时自动从 0 重置 `.part`）。`ftps://host[:990]/...` 使用隐式 TLS，`ftps://host:<非990端口>/...` 使用显式 `AUTH TLS` + `PBSZ 0` + `PROT P` 并拒绝降级明文。
+    - `magnet:?` / `.torrent`：路由至 `bittorrent` 模块（仅 `--features bittorrent` 构建启用，默认构建显式返回 `ToolUnavailable` 退出码 `10`）。
     - `sftp://`：显式拒绝并返回退出码 `2`（`InvalidRequest`）。
 - `task list [--category <cat>] [--state <state>] [--queue <id>] [--search <kw>] [--limit <N>]`
 - `task show <task_id>`：返回快照、速度、`owned_artifact_paths`、错误码与原因（URL 已脱敏）。
@@ -134,7 +135,7 @@
 - `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
 
 ### 15. `doctor` & `register-host` —— 诊断与浏览器宿主注册
-- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
+- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）、编译特性开关（`compiled_features.bittorrent`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
 - `register-host [--exe <path>] [--extension-id <id>] [--extra-extension-id <csv>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，默认已内置固定 Chromium 扩展 ID `dhijcoaeibjnahlopghmegilfdcebbef` 与 Firefox 扩展 ID `extension@rushdrop.app` 且 GUI 启动自动双清单注册，`--extra-extension-id` 支持逗号分隔附加商店/自定义扩展 ID，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
 
 ### 16. `lan-drop` —— 手机局域网 Web 投递（鸿蒙 / iOS / 安卓）

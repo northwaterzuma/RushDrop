@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod bt;
 pub mod checkpoint;
 pub mod download;
 pub mod ftp;
@@ -12,6 +13,7 @@ pub mod transfer;
 pub mod zip_preview;
 
 pub use auth::*;
+pub use bt::*;
 pub use checkpoint::*;
 pub use download::*;
 pub use ftp::*;

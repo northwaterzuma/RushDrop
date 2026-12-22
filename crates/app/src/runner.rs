@@ -42,10 +42,12 @@ pub enum DownloadEngineMode {
     NativeFtp,
     YtDlp,
     HuggingFace,
+    BitTorrent,
 }
 
 /// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, `ftp`/`ftps` to `native_ftp`,
-/// Hugging Face URLs/`hf://` to `huggingface`, and ordinary direct HTTP/HTTPS links to `native_http`.
+/// Hugging Face URLs/`hf://` to `huggingface`, `magnet:?`/`.torrent` to `bittorrent`,
+/// and ordinary direct HTTP/HTTPS links to `native_http`.
 pub fn select_download_engine(
     raw_url: &str,
     media_intent: Option<&MediaIntent>,
@@ -56,7 +58,11 @@ pub fn select_download_engine(
         DownloadEngineMode::NativeFtp => return "native_ftp",
         DownloadEngineMode::YtDlp => return "ytdlp",
         DownloadEngineMode::HuggingFace => return "huggingface",
+        DownloadEngineMode::BitTorrent => return "bittorrent",
         DownloadEngineMode::Auto => {}
+    }
+    if mdm_engine::is_bittorrent_source(raw_url) {
+        return "bittorrent";
     }
     if mdm_tools::is_huggingface_url(raw_url) {
         return "huggingface";
@@ -1944,6 +1950,66 @@ fn handle_huggingface_request(
     });
 }
 
+fn handle_bittorrent_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "bittorrent",
+    ));
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let mut cfg = mdm_engine::BtTransferConfig::new(request.page_url.clone(), out_dir);
+    cfg.enable_dht = true;
+    let prog_tx = event_tx.clone();
+    let tid = request.task_id.clone();
+    let aid = request.attempt_id.clone();
+    let outcome = tokio_rt.block_on(mdm_engine::execute_bt_download(
+        cfg,
+        rate_limiter.clone(),
+        Arc::clone(cancel_flag),
+        move |p| {
+            let _ = prog_tx.send(WorkerEvent::Progress {
+                task_id: tid.clone(),
+                attempt_id: aid.clone(),
+                bytes: p.bytes_received,
+                total_bytes: p.total_bytes,
+                speed_bps: p.speed_bps,
+            });
+        },
+    ));
+    match outcome {
+        Ok(res) => {
+            let final_str = res.final_path.to_string_lossy().to_string();
+            dialogue.finish("completed", None, Some(&final_str));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            dialogue.finish("failed", Some(&format!("{:?}", err.code)), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{:?}: {}", err.code, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+        }
+    }
+}
+
 fn handle_request(
     request: StartRequest,
     event_tx: &WorkerEventSender,
@@ -1982,6 +2048,17 @@ fn handle_request(
     }
     if engine == "huggingface" {
         handle_huggingface_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+    if engine == "bittorrent" {
+        handle_bittorrent_request(
             request,
             event_tx,
             log_store,

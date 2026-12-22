@@ -151,9 +151,12 @@ impl TaskRecord {
                     exclude_globs: exclude_globs.clone(),
                 }),
             ),
+            SourceSpec::BitTorrent { source, .. } => ("bittorrent", source.as_str(), None),
         };
         let redacted = if source_kind == "huggingface" {
             format!("hf://{}", raw_url)
+        } else if source_kind == "bittorrent" {
+            raw_url.to_string()
         } else {
             mdm_ipc::redact_sensitive_url(raw_url)
         };

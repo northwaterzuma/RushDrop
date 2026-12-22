@@ -122,6 +122,7 @@ impl RustCatchDesktopApp {
     }
 
     pub fn drain_ipc_requests(&mut self) -> bool {
+        self.drain_aria2_rpc_calls();
         let calls: Vec<PendingIpcCall> = self
             .ipc_rx
             .as_ref()
@@ -321,6 +322,63 @@ impl RustCatchDesktopApp {
             "hf.token.set" => (self.ipc_hf_token_set(&req.args), false),
             "hf.token.clear" => (self.ipc_hf_token_clear(), false),
             "hf.token.status" => (self.ipc_hf_token_status(), false),
+            "aria2.status" => (IpcResponse::ok(self.aria2_rpc_status_json()), false),
+            "aria2.enable" => {
+                let port = args
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.min(u16::MAX as u64) as u16)
+                    .unwrap_or(self.aria2_rpc_port);
+                let origins = args.get("allow_origin").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                });
+                match self.apply_aria2_rpc_state(true, port, origins) {
+                    Ok(()) => {
+                        let mut status = self.aria2_rpc_status_json();
+                        if let Some(ref store) = self.state_store
+                            && let Some(sec) = crate::store::load_aria2_secret(store.root_dir())
+                            && let Some(map) = status.as_object_mut()
+                        {
+                            map.insert("secret".to_string(), serde_json::Value::String(sec));
+                        }
+                        (IpcResponse::ok(status), false)
+                    }
+                    Err(e) => (IpcResponse::err(10, ErrorCode::InternalError, e), false),
+                }
+            }
+            "aria2.disable" => {
+                let _ = self.apply_aria2_rpc_state(false, self.aria2_rpc_port, None);
+                (IpcResponse::ok(self.aria2_rpc_status_json()), false)
+            }
+            "aria2.rotate_secret" => match self.rotate_aria2_rpc_secret() {
+                Ok(new_sec) => {
+                    let mut status = self.aria2_rpc_status_json();
+                    if let Some(map) = status.as_object_mut() {
+                        map.insert("secret".to_string(), serde_json::Value::String(new_sec));
+                    }
+                    (IpcResponse::ok(status), false)
+                }
+                Err(e) => (IpcResponse::err(10, ErrorCode::InternalError, e), false),
+            },
+            "aria2.origins_set" => {
+                let origins: Vec<String> = args
+                    .get("origins")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let running = self.aria2_rpc_server.is_some();
+                match self.apply_aria2_rpc_state(running, self.aria2_rpc_port, Some(origins)) {
+                    Ok(()) => (IpcResponse::ok(self.aria2_rpc_status_json()), false),
+                    Err(e) => (IpcResponse::err(2, ErrorCode::InvalidRequest, e), false),
+                }
+            }
             "limit.get" => (
                 IpcResponse::ok(serde_json::json!({
                     "global_rate_limit_bps": self.worker.global_rate_limit(),
@@ -2595,6 +2653,31 @@ pub fn run_headless_daemon_with_options(
                     "NAS Web Drop ready (nas_mode={}, port={}, token_configured={})",
                     nas_mode, app.lan_drop_port, tok_ok
                 ),
+            );
+        }
+    }
+    if env_flag_enabled("RUSHDROP_ARIA2_RPC_ENABLED") || app.aria2_rpc_enabled {
+        let port = std::env::var("RUSHDROP_ARIA2_RPC_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(app.aria2_rpc_port);
+        let origins = std::env::var("RUSHDROP_ARIA2_ALLOWED_ORIGINS")
+            .ok()
+            .map(|csv| {
+                csv.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            });
+        if let Err(err) = app.apply_aria2_rpc_state(true, port, origins) {
+            app.log_store
+                .append_daemon("error", "aria2_rpc", &format!("Failed to start aria2 RPC: {}", err));
+        } else {
+            app.log_store.append_daemon(
+                "info",
+                "aria2_rpc",
+                &format!("aria2 JSON-RPC ready (port={})", app.aria2_rpc_port),
             );
         }
     }

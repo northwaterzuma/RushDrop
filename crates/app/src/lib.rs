@@ -1,4 +1,5 @@
 pub mod app;
+pub mod aria2_compat;
 pub mod autostart;
 pub mod batch;
 pub mod capture;
@@ -22,6 +23,7 @@ pub mod theme;
 pub mod tray;
 pub mod ui;
 
+pub use aria2_compat::*;
 pub use autostart::*;
 pub use batch::*;
 pub use capture::*;

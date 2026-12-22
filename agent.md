@@ -150,6 +150,13 @@
 - `hf add <repo_or_url> [--repo-type <model|dataset|space>] [--rev <main>] [--endpoint <url>] [--include <glob>...] [--exclude <glob>...] [--out-dir <dir>] [--connections <1..32>] [--queued] [--wait] [--timeout-sec <N>]`：创建单任务多子文件仓库下载。
 - `hf token <set [--token <val> | --token-stdin] | clear | status>`：管理访问令牌（推荐 `--token-stdin` 避免进入 shell 历史，`status` 仅返回是否已配置）。
 
+### 18. `aria2` —— 默认关闭的 `aria2` JSON-RPC 2.0 兼容服务（对接 AriaNg / 油猴 / 群晖 NAS）
+- 桌面模式强制仅绑定 `127.0.0.1:<port>`，含 Host 防 DNS Rebinding、精确 `Origin` 白名单（禁止 `*` 与 `"null"`）、常量时间 `token:<secret>` 鉴权（含 `system.multicall` 全部子调用，上限 64）；`aria2.remove` / `removeDownloadResult` / `purgeDownloadResult` **仅删记录绝不删盘**。
+- `aria2 status`：查询运行状态、监听端点与白名单 Origins（不回显 Secret）。
+- `aria2 enable [--port <N>] [--allow-origin <origin>...]`：启用兼容服务（默认端口 `6800`，首次启用自动生成 32B 随机 hex Secret）。
+- `aria2 disable`：关闭服务并释放监听端口。
+- `aria2 rotate-secret`：轮换 Secret 并热重启服务。
+
 ---
 
 ## 四、网站对话日志排障 SOP（给 AI 的诊断指南）

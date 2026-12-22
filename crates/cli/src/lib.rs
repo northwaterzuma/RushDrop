@@ -119,6 +119,8 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Manage the optional token-protected LAN Web Drop server for phones/tablets
     LanDrop(LanDropCmd),
+    /// Manage the default-OFF, secret-protected aria2 JSON-RPC compatibility server
+    Aria2(Aria2Cmd),
     /// Generate Chrome/Edge Native Messaging host manifest
     RegisterHost(RegisterHostArgs),
 }
@@ -656,6 +658,29 @@ pub enum LanDropSubcmd {
     Disable,
     /// Rotate LAN Web Drop access token (immediately invalidates old QR/links)
     RotateToken,
+}
+
+#[derive(Debug, Args)]
+pub struct Aria2Cmd {
+    #[command(subcommand)]
+    pub action: Aria2Subcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Aria2Subcmd {
+    /// Show aria2 JSON-RPC server status (never prints secret)
+    Status,
+    /// Enable aria2 JSON-RPC compatibility server on 127.0.0.1:<port>
+    Enable {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        allow_origin: Vec<String>,
+    },
+    /// Disable aria2 JSON-RPC compatibility server
+    Disable,
+    /// Rotate aria2 RPC secret and hot-reload server
+    RotateSecret,
 }
 
 #[derive(Debug, Args)]
@@ -2014,6 +2039,15 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             ),
             LanDropSubcmd::Disable => call("lan_drop.disable", serde_json::json!({})),
             LanDropSubcmd::RotateToken => call("lan_drop.rotate_token", serde_json::json!({})),
+        },
+        Commands::Aria2(a) => match &a.action {
+            Aria2Subcmd::Status => call("aria2.status", serde_json::json!({})),
+            Aria2Subcmd::Enable { port, allow_origin } => call(
+                "aria2.enable",
+                serde_json::json!({ "port": port, "allow_origin": allow_origin }),
+            ),
+            Aria2Subcmd::Disable => call("aria2.disable", serde_json::json!({})),
+            Aria2Subcmd::RotateSecret => call("aria2.rotate_secret", serde_json::json!({})),
         },
         Commands::RegisterHost(_) => unreachable!("handled prior to IPC dispatch"),
     }

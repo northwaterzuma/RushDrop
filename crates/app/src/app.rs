@@ -1107,6 +1107,56 @@ impl RustCatchDesktopApp {
                                         });
                                     });
                                 ui.separator();
+                                egui::CollapsingHeader::new("aria2 RPC 兼容服务 (AriaNg / 油猴 / NAS)")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        let mut rpc_enabled = self.aria2_rpc_enabled;
+                                        let mut port_str = self.aria2_rpc_port.to_string();
+                                        let mut origins_csv = self.aria2_allowed_origins.join(", ");
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut rpc_enabled, "启用 (默认关闭，仅监听 127.0.0.1)");
+                                            ui.label("端口:");
+                                            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(64.0));
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Origin 白名单:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut origins_csv)
+                                                    .hint_text("逗号分隔精确 Origin，禁止 *")
+                                                    .desired_width(300.0),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("应用 aria2 RPC 设置").clicked() {
+                                                let port = port_str.trim().parse::<u16>().unwrap_or(self.aria2_rpc_port);
+                                                let list: Vec<String> = origins_csv
+                                                    .split(',')
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_string)
+                                                    .collect();
+                                                if let Err(err) = self.apply_aria2_rpc_state(rpc_enabled, port, Some(list)) {
+                                                    self.status_message = format!("aria2 RPC 启动失败: {}", err);
+                                                }
+                                            }
+                                            if ui.button("轮换 Secret").clicked() {
+                                                match self.rotate_aria2_rpc_secret() {
+                                                    Ok(sec) => {
+                                                        ui.ctx().copy_text(sec);
+                                                        self.status_message = "aria2 RPC Secret 已轮换并复制到剪贴板".to_string();
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_message = format!("轮换失败: {}", err);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        ui.weak(format!(
+                                            "AriaNg 地址: http://127.0.0.1:{}/jsonrpc（必须填写 Secret Token）",
+                                            self.aria2_rpc_port
+                                        ));
+                                    });
+                                ui.separator();
                                 egui::CollapsingHeader::new("分类扩展名规则 (逗号分隔)")
                                     .default_open(false)
                                     .show(ui, |ui| {

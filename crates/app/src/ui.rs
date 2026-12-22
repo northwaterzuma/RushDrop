@@ -274,6 +274,11 @@ pub struct RustCatchDesktopApp {
     pub lan_drop_copy_notice: Option<String>,
     pub lan_drop_server: Option<crate::lan_drop::LanDropServer>,
     pub lan_drop_rx: Option<Receiver<PendingIpcCall>>,
+    pub aria2_rpc_enabled: bool,
+    pub aria2_rpc_port: u16,
+    pub aria2_allowed_origins: Vec<String>,
+    pub aria2_rpc_server: Option<crate::aria2_compat::Aria2RpcServer>,
+    pub aria2_rpc_rx: Option<Receiver<crate::aria2_compat::PendingAria2Call>>,
     pub ipc_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -414,6 +419,11 @@ impl Default for RustCatchDesktopApp {
             lan_drop_copy_notice: None,
             lan_drop_server: None,
             lan_drop_rx: None,
+            aria2_rpc_enabled: false,
+            aria2_rpc_port: crate::aria2_compat::DEFAULT_ARIA2_RPC_PORT,
+            aria2_allowed_origins: Vec::new(),
+            aria2_rpc_server: None,
+            aria2_rpc_rx: None,
             ipc_wake_cb: None,
         }
     }
@@ -672,6 +682,11 @@ impl RustCatchDesktopApp {
             lan_drop_copy_notice: None,
             lan_drop_server: None,
             lan_drop_rx: None,
+            aria2_rpc_enabled: false,
+            aria2_rpc_port: crate::aria2_compat::DEFAULT_ARIA2_RPC_PORT,
+            aria2_allowed_origins: Vec::new(),
+            aria2_rpc_server: None,
+            aria2_rpc_rx: None,
             ipc_wake_cb: None,
         };
 
@@ -700,6 +715,9 @@ impl RustCatchDesktopApp {
                 app.default_download_dir = persisted.default_download_dir.clone();
                 app.hf_endpoint = persisted.hf_endpoint.clone();
                 app.options_hf_endpoint = persisted.hf_endpoint.clone();
+                app.aria2_rpc_enabled = persisted.aria2_rpc_enabled;
+                app.aria2_rpc_port = persisted.aria2_rpc_port;
+                app.aria2_allowed_origins = persisted.aria2_allowed_origins.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.launch_at_startup = persisted.launch_at_startup;
                 app.category_rules = normalize_category_rules(&persisted.category_rules);
@@ -773,6 +791,9 @@ impl RustCatchDesktopApp {
             ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
             default_download_dir: self.default_download_dir.clone(),
             hf_endpoint: self.hf_endpoint.clone(),
+            aria2_rpc_enabled: self.aria2_rpc_enabled,
+            aria2_rpc_port: self.aria2_rpc_port,
+            aria2_allowed_origins: self.aria2_allowed_origins.clone(),
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
             category_rules: self.category_rules.clone(),

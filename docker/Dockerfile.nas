@@ -8,6 +8,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RUSHDROP_LAN_DROP_ENABLED=1 \
     RUSHDROP_LAN_DROP_BIND=0.0.0.0 \
     RUSHDROP_LAN_DROP_PORT=18765 \
+    RUSHDROP_ARIA2_RPC_ENABLED=0 \
+    RUSHDROP_ARIA2_RPC_PORT=6800 \
     RUSHDROP_DATA_DIR=/data \
     RUSHDROP_LOG_DIR=/logs \
     RUSHDROP_DOWNLOAD_DIR=/downloads
@@ -40,7 +42,7 @@ ENV PATH="/opt/rushdrop:${PATH}"
 
 WORKDIR /opt/rushdrop
 VOLUME ["/downloads", "/data", "/logs"]
-EXPOSE 18765
+EXPOSE 18765 6800
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/opt/rushdrop/rushdrop-cli", "--no-autostart", "--json", "daemon", "status"]

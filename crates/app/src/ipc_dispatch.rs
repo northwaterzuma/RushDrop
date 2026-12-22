@@ -320,6 +320,7 @@ impl RustCatchDesktopApp {
                 IpcResponse::ok(serde_json::json!({
                     "global_rate_limit_bps": self.worker.global_rate_limit(),
                     "default_max_connections": self.default_max_connections,
+                    "enable_high_concurrency_cap": self.enable_high_concurrency_cap,
                 })),
                 false,
             ),
@@ -653,8 +654,8 @@ impl RustCatchDesktopApp {
         let max_conns = args
             .get("connections")
             .and_then(|v| v.as_u64())
-            .map(|n| (n as u8).clamp(1, 16))
-            .unwrap_or_else(|| self.default_max_connections.clamp(1, 16));
+            .map(|n| (n as u8).clamp(1, 32))
+            .unwrap_or_else(|| self.default_max_connections.clamp(1, 32));
 
         if start_now {
             let rev = self
@@ -1108,6 +1109,7 @@ impl RustCatchDesktopApp {
             "close_to_tray": self.close_to_tray,
             "default_download_dir": self.effective_download_dir(),
             "default_max_connections": self.default_max_connections,
+            "enable_high_concurrency_cap": self.enable_high_concurrency_cap,
             "network_mode": self.network_mode,
             "proxy_url": self.proxy_url,
             "ytdlp_cookies_file": self.ytdlp_cookies_file,
@@ -1168,8 +1170,18 @@ impl RustCatchDesktopApp {
                 };
             }
             "default_max_connections" => match raw_val.parse::<u8>() {
-                Ok(n) => self.default_max_connections = n.clamp(1, 16),
-                Err(_) => return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected 1..16"),
+                Ok(n) => self.default_max_connections = n.clamp(1, 32),
+                Err(_) => return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected 1..32"),
+            },
+            "enable_high_concurrency_cap" => match raw_val {
+                "true" | "1" => self.enable_high_concurrency_cap = true,
+                "false" | "0" => {
+                    self.enable_high_concurrency_cap = false;
+                    self.default_max_connections = self.default_max_connections.clamp(1, 16);
+                }
+                _ => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
             },
             "global_rate_limit_bps" => match raw_val.parse::<u64>() {
                 Ok(bps) => self.worker.set_global_rate_limit(bps),

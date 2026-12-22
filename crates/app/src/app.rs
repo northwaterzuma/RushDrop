@@ -791,7 +791,9 @@ impl RustCatchDesktopApp {
             }
             UiDialog::Options => {
                 let mut dir_input = self.options_dir_input.clone();
-                let mut max_conn = self.options_max_connections.clamp(1, 16) as u32;
+                let mut high_conc_cap = self.options_enable_high_concurrency_cap;
+                let max_slider_cap = if high_conc_cap { 32 } else { 16 };
+                let mut max_conn = self.options_max_connections.clamp(1, max_slider_cap) as u32;
                 let mut rate_kbs = self.options_rate_limit_kbs.clone();
                 let mut net_mode = self.options_network_mode.clone();
                 let mut proxy_input = self.options_proxy_input.clone();
@@ -878,7 +880,17 @@ impl RustCatchDesktopApp {
                                         ui.end_row();
 
                                         ui.label("默认单任务最大连接数");
-                                        ui.add(egui::Slider::new(&mut max_conn, 1..=16));
+                                        ui.vertical(|ui| {
+                                            let upper = if high_conc_cap { 32 } else { 16 };
+                                            if max_conn > upper {
+                                                max_conn = upper;
+                                            }
+                                            ui.add(egui::Slider::new(&mut max_conn, 1..=upper));
+                                            ui.checkbox(
+                                                &mut high_conc_cap,
+                                                "启用高级高并发上限 (17–32，按实测吞吐自动爬坡，遇 429/503 自动降档)",
+                                            );
+                                        });
                                         ui.end_row();
 
                                         ui.label("全局限速 (KB/s)");
@@ -1111,7 +1123,9 @@ impl RustCatchDesktopApp {
                     });
 
                 self.options_dir_input = dir_input;
-                self.options_max_connections = (max_conn as u8).clamp(1, 16);
+                self.options_enable_high_concurrency_cap = high_conc_cap;
+                let eff_cap: u8 = if high_conc_cap { 32 } else { 16 };
+                self.options_max_connections = (max_conn as u8).clamp(1, eff_cap);
                 self.options_rate_limit_kbs = rate_kbs;
                 self.options_network_mode = net_mode.clone();
                 self.options_proxy_input = proxy_input.clone();
@@ -1175,6 +1189,7 @@ impl RustCatchDesktopApp {
                     let bps = parsed_kbs.saturating_mul(1024);
                     let dir = Some(self.options_dir_input.clone());
                     let max_c = self.options_max_connections;
+                    self.enable_high_concurrency_cap = self.options_enable_high_concurrency_cap;
                     let mode = self.options_network_mode.clone();
                     let proxy = Some(self.options_proxy_input.clone());
                     self.apply_category_rules_draft();

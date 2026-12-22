@@ -684,3 +684,263 @@ async fn test_endgame_shadow_worker_wins_last_block_without_overlap_corruption()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_adaptive_ramp_up_stops_when_server_bandwidth_plateaus() {
+    // 1.5 MiB payload served through a global shared 512 KiB/s server limiter.
+    let payload = Arc::new(deterministic_payload(1536 * 1024));
+    let expected_sha = hex::encode(Sha256::digest(&*payload));
+    let srv_limiter = SharedRateLimiter::new(512 * 1024);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_payload = Arc::clone(&payload);
+    let srv_in_flight = Arc::clone(&in_flight);
+    let srv_peak = Arc::clone(&peak_in_flight);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let p = Arc::clone(&srv_payload);
+            let lim = srv_limiter.clone();
+            let cur = Arc::clone(&srv_in_flight);
+            let peak = Arc::clone(&srv_peak);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_head = req.lines().next().unwrap_or("").starts_with("HEAD ");
+                let range_hdr = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("range") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let total = p.len();
+                if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                    && let Some((s, e)) = r.split_once('-')
+                {
+                    let start = s.parse::<usize>().unwrap_or(0);
+                    let end = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                    let is_probe = is_head || (start == 0 && end == 0);
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"ramp-v1\"\r\nConnection: close\r\n\r\n",
+                        end - start + 1,
+                        start,
+                        end,
+                        total
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() || is_head {
+                        return;
+                    }
+                    struct Dec(Arc<AtomicUsize>);
+                    impl Drop for Dec {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _dec = if !is_probe {
+                        let now_c = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now_c, Ordering::SeqCst);
+                        Some(Dec(Arc::clone(&cur)))
+                    } else {
+                        None
+                    };
+                    for chunk in p[start..=end].chunks(16 * 1024) {
+                        let mut pos = 0;
+                        while pos < chunk.len() {
+                            let (granted, wait_ms) = lim.acquire(chunk.len() - pos);
+                            if granted > 0 {
+                                if sock.write_all(&chunk[pos..pos + granted]).await.is_err() {
+                                    return;
+                                }
+                                pos += granted;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(wait_ms.min(20))).await;
+                            }
+                        }
+                    }
+                    let _ = sock.flush().await;
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"ramp-v1\"\r\nConnection: close\r\n\r\n",
+                    total
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                if !is_head {
+                    let _ = sock.write_all(&p).await;
+                }
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let dir = temp_dir("rushdrop-e2e-ramp");
+    let mut cfg = TransferConfig::new(
+        "task-ramp",
+        format!("http://127.0.0.1:{}/plateau.bin", addr.port()),
+        dir.clone(),
+        "plateau.bin",
+    );
+    cfg.max_connections = 32;
+    cfg.min_block_bytes = 32 * 1024;
+    cfg.ramp_interval_ms = 250;
+    cfg.slow_rescue_grace_ms = 10_000;
+    cfg.enable_endgame = false;
+
+    let res = execute_http_download(
+        cfg,
+        SharedRateLimiter::new(0),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert_eq!(res.sha256, expected_sha);
+    assert!(
+        peak <= 12,
+        "expected adaptive ramp-up to stop at <= 12 connections on bandwidth plateau, saw peak={}",
+        peak
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_adaptive_concurrency_halves_on_http_429_and_recovers() {
+    let payload = Arc::new(deterministic_payload(512 * 1024));
+    let expected_sha = hex::encode(Sha256::digest(&*payload));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let saw_429 = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_payload = Arc::clone(&payload);
+    let srv_in_flight = Arc::clone(&in_flight);
+    let srv_429 = Arc::clone(&saw_429);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let p = Arc::clone(&srv_payload);
+            let cur = Arc::clone(&srv_in_flight);
+            let cnt429 = Arc::clone(&srv_429);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_head = req.lines().next().unwrap_or("").starts_with("HEAD ");
+                let range_hdr = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("range") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let total = p.len();
+                if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                    && let Some((s, e)) = r.split_once('-')
+                {
+                    let start = s.parse::<usize>().unwrap_or(0);
+                    let end = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                    let is_probe = is_head || (start == 0 && end == 0);
+                    if !is_probe {
+                        struct Dec(Arc<AtomicUsize>);
+                        impl Drop for Dec {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _dec = Dec(Arc::clone(&cur));
+                        if active > 4 {
+                            cnt429.fetch_add(1, Ordering::SeqCst);
+                            let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"rl-v1\"\r\nConnection: close\r\n\r\n",
+                            end - start + 1,
+                            start,
+                            end,
+                            total
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&p[start..=end]).await;
+                        let _ = sock.flush().await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"rl-v1\"\r\nConnection: close\r\n\r\n",
+                        end - start + 1,
+                        start,
+                        end,
+                        total
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(&p[start..=end]).await;
+                    }
+                    let _ = sock.flush().await;
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"rl-v1\"\r\nConnection: close\r\n\r\n",
+                    total
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                if !is_head {
+                    let _ = sock.write_all(&p).await;
+                }
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let dir = temp_dir("rushdrop-e2e-429");
+    let mut cfg = TransferConfig::new(
+        "task-429",
+        format!("http://127.0.0.1:{}/ratelimited.bin", addr.port()),
+        dir.clone(),
+        "ratelimited.bin",
+    );
+    cfg.max_connections = 32;
+    cfg.min_block_bytes = 32 * 1024;
+    cfg.slow_rescue_grace_ms = 10_000;
+    cfg.enable_endgame = false;
+
+    let res = execute_http_download(
+        cfg,
+        SharedRateLimiter::new(0),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.sha256, expected_sha);
+    assert!(
+        saw_429.load(Ordering::SeqCst) > 0,
+        "test must trigger HTTP 429 from > 4 initial connections"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

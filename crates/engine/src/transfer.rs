@@ -11,7 +11,10 @@ use crate::checkpoint::TransferCheckpoint;
 use crate::http_validator::{
     RangeResponseDecision, SourceValidator, evaluate_range_response, parse_content_range,
 };
-use crate::planner::{ByteInterval, MIN_WORK_BLOCK_BYTES, SegmentPlanner};
+use crate::planner::{
+    ByteInterval, DEFAULT_MAX_CONNECTIONS, HARD_MAX_CONNECTIONS, MIN_WORK_BLOCK_BYTES,
+    SegmentPlanner,
+};
 use crate::rate_limiter::SharedRateLimiter;
 use mdm_ipc::{CollisionPolicy, ErrorCode, ErrorDetail, sanitize_file_name};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -20,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -30,8 +33,166 @@ const MAX_REDIRECTS: usize = 10;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_SLOW_RESCUE_GRACE_MS: u64 = 8_000;
+const DEFAULT_RAMP_INTERVAL_MS: u64 = 3_000;
+const DEFAULT_GLOBAL_CONNECTION_BUDGET: usize = 64;
 const SUPERVISOR_TICK_MS: u64 = 250;
+const MAX_THROTTLE_EVENTS_PER_TRANSFER: usize = 16;
+const THROTTLE_HALVING_DEBOUNCE_MS: u64 = 250;
+static GLOBAL_ACTIVE_HTTP_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 pub const DEFAULT_CONNECTIVITY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+struct GlobalConnectionGuard;
+
+impl GlobalConnectionGuard {
+    fn acquire() -> Self {
+        GLOBAL_ACTIVE_HTTP_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for GlobalConnectionGuard {
+    fn drop(&mut self) {
+        GLOBAL_ACTIVE_HTTP_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Adaptive per-transfer concurrency controller:
+/// - Requests `<= 8` run directly at the requested cap.
+/// - Requests `9..=32` start at `8` and step `+4` per `ramp_interval_ms` only when measured
+///   throughput improves `>= 10%`, enough splittable bytes remain, and global budget permits.
+/// - HTTP 429/503/connection reset halves `current_cap` (min 1) and freezes ramp-up.
+#[derive(Debug, Clone)]
+pub struct AdaptiveConcurrencyController {
+    pub requested_max: usize,
+    pub current_cap: usize,
+    pub ramp_interval_ms: u64,
+    pub global_budget: usize,
+    pub plateau_reached: bool,
+    pub freeze_until: Option<Instant>,
+    last_eval_at: Instant,
+    last_eval_bytes: u64,
+    prev_window_bps: u64,
+    last_throttle_at: Option<Instant>,
+}
+
+impl AdaptiveConcurrencyController {
+    pub fn new(
+        requested_max: u8,
+        ramp_interval_ms: u64,
+        global_budget: usize,
+        initial_bytes: u64,
+    ) -> Self {
+        let req = requested_max.clamp(1, HARD_MAX_CONNECTIONS) as usize;
+        let initial_cap = req.min(DEFAULT_MAX_CONNECTIONS as usize);
+        Self {
+            requested_max: req,
+            current_cap: initial_cap,
+            ramp_interval_ms: ramp_interval_ms.max(50),
+            global_budget: global_budget.max(1),
+            plateau_reached: false,
+            freeze_until: None,
+            last_eval_at: Instant::now(),
+            last_eval_bytes: initial_bytes,
+            prev_window_bps: 0,
+            last_throttle_at: None,
+        }
+    }
+
+    pub fn is_frozen(&self, now: Instant) -> bool {
+        self.freeze_until.is_some_and(|until| now < until)
+    }
+
+    pub fn on_tick(
+        &mut self,
+        now: Instant,
+        total_committed_bytes: u64,
+        remaining_splittable_bytes: u64,
+        min_block: u64,
+        global_active: usize,
+    ) -> bool {
+        if self.requested_max <= DEFAULT_MAX_CONNECTIONS as usize
+            || self.plateau_reached
+            || self.current_cap >= self.requested_max
+        {
+            return false;
+        }
+        if let Some(until) = self.freeze_until {
+            if now < until {
+                return false;
+            }
+            self.freeze_until = None;
+            self.last_eval_at = now;
+            self.last_eval_bytes = total_committed_bytes;
+            return false;
+        }
+        let dt_ms = now.duration_since(self.last_eval_at).as_millis() as u64;
+        if dt_ms < self.ramp_interval_ms {
+            return false;
+        }
+        let delta = total_committed_bytes.saturating_sub(self.last_eval_bytes);
+        let window_bps = ((delta as u128 * 1000) / dt_ms.max(1) as u128) as u64;
+        self.last_eval_at = now;
+        self.last_eval_bytes = total_committed_bytes;
+
+        let can_grow = remaining_splittable_bytes >= min_block.saturating_mul(2)
+            && global_active < self.global_budget;
+        if !can_grow {
+            return false;
+        }
+        if self.prev_window_bps == 0 {
+            if window_bps > 0 {
+                self.prev_window_bps = window_bps;
+                let next = (self.current_cap + 4).min(self.requested_max);
+                let grew = next > self.current_cap;
+                self.current_cap = next;
+                return grew;
+            }
+            return false;
+        }
+        if window_bps >= self.prev_window_bps.saturating_mul(110) / 100 {
+            self.prev_window_bps = window_bps;
+            let next = (self.current_cap + 4).min(self.requested_max);
+            let grew = next > self.current_cap;
+            self.current_cap = next;
+            return grew;
+        }
+        self.plateau_reached = true;
+        false
+    }
+
+    pub fn on_throttle(&mut self, now: Instant, retry_after_ms: Option<u64>) -> bool {
+        let freeze_ms = retry_after_ms.unwrap_or(30_000).clamp(100, 300_000);
+        let target_until = now + Duration::from_millis(freeze_ms);
+        self.freeze_until = Some(
+            self.freeze_until
+                .map_or(target_until, |cur| cur.max(target_until)),
+        );
+        if self
+            .last_throttle_at
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(THROTTLE_HALVING_DEBOUNCE_MS))
+        {
+            return false;
+        }
+        self.last_throttle_at = Some(now);
+        self.current_cap = (self.current_cap / 2).max(1);
+        self.plateau_reached = true;
+        true
+    }
+}
+
+fn is_throttle_or_reset_error(err: &ErrorDetail) -> bool {
+    if err.code == ErrorCode::RateLimited {
+        return true;
+    }
+    if err.code == ErrorCode::NetworkError && err.retryable {
+        let lower = err.message.to_ascii_lowercase();
+        return lower.contains("reset")
+            || lower.contains("503")
+            || lower.contains("429")
+            || lower.contains("refused");
+    }
+    false
+}
 
 /// Normalizes a configured network mode string to `system`, `manual`, or `direct`.
 pub fn normalize_network_mode(mode: &str) -> String {
@@ -145,6 +306,8 @@ pub struct TransferConfig {
     pub checkpoint_interval_bytes: u64,
     pub slow_rescue_grace_ms: u64,
     pub enable_endgame: bool,
+    pub ramp_interval_ms: u64,
+    pub global_connection_budget: usize,
 }
 
 impl TransferConfig {
@@ -159,7 +322,7 @@ impl TransferConfig {
             url: url.into(),
             output_dir,
             file_name_hint: file_name_hint.into(),
-            max_connections: 8,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             min_block_bytes: MIN_WORK_BLOCK_BYTES,
             collision_policy: CollisionPolicy::Rename,
             extra_headers: BTreeMap::new(),
@@ -169,6 +332,8 @@ impl TransferConfig {
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL_BYTES,
             slow_rescue_grace_ms: DEFAULT_SLOW_RESCUE_GRACE_MS,
             enable_endgame: true,
+            ramp_interval_ms: DEFAULT_RAMP_INTERVAL_MS,
+            global_connection_budget: DEFAULT_GLOBAL_CONNECTION_BUDGET,
         }
     }
 
@@ -1106,6 +1271,26 @@ where
 
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
+        if matches!(status, 429 | 503) {
+            let err = classify_terminal_http_status(status, &headers);
+            on_dialogue(HttpDialogueRecord {
+                event: "http_throttle".to_string(),
+                method: Some("GET".to_string()),
+                url: effective_url.clone(),
+                segment_id: Some(lease.segment_id),
+                status_code: Some(status),
+                req_headers: BTreeMap::new(),
+                resp_headers: headers_to_map(&headers),
+                latency_ms: None,
+                bytes_transferred: None,
+                error_code: Some(format!("{:?}", err.code)),
+                hint_for_ai: Some(err.message.clone()),
+            });
+            let mut rt = runtime.lock().unwrap();
+            rt.planner.release_worker(lease.segment_id, &worker_id);
+            rt.active_workers = rt.active_workers.saturating_sub(1);
+            return Err(err);
+        }
         let total_from_cr = header_str(&headers, "content-range")
             .and_then(|h| parse_content_range(h).ok())
             .and_then(|cr| cr.total)
@@ -1931,8 +2116,13 @@ where
         })?;
     }
 
-    let worker_count = (config.max_connections.clamp(1, 16) as usize).min(planner.segments.len().max(1));
-    let max_pool_workers = config.max_connections.clamp(1, 16) as usize;
+    let mut adaptive = AdaptiveConcurrencyController::new(
+        config.max_connections,
+        config.ramp_interval_ms,
+        config.global_connection_budget,
+        resumed_from_bytes,
+    );
+    let worker_count = adaptive.current_cap.min(planner.segments.len().max(1));
     let runtime = Arc::new(Mutex::new(PlannerRuntime {
         planner,
         validator: probe.validator.clone(),
@@ -1951,6 +2141,8 @@ where
 
     let mut join_set = JoinSet::new();
     let mut worker_seq = 0usize;
+    let mut throttle_events = 0usize;
+    let mut next_spawn_allowed_at: Option<Instant> = None;
     let spawn_segment = |js: &mut JoinSet<Result<bool, ErrorDetail>>,
                          wid: String,
                          preassigned: Option<crate::planner::SegmentLease>| {
@@ -1964,6 +2156,7 @@ where
         let dlg = Arc::clone(&on_dialogue);
         let uc = probe.url_credentials.clone();
         js.spawn(async move {
+            let _conn_guard = GlobalConnectionGuard::acquire();
             run_segment_worker(
                 wid,
                 preassigned,
@@ -1990,15 +2183,57 @@ where
 
     let mut first_error: Option<ErrorDetail> = None;
     let mut used_multi = worker_count > 1;
-    let mut tick = tokio::time::interval(Duration::from_millis(SUPERVISOR_TICK_MS));
+    let tick_ms = SUPERVISOR_TICK_MS.min(config.ramp_interval_ms.max(50) / 2).max(50);
+    let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
+
+    let fill_pool_if_allowed =
+        |js: &mut JoinSet<Result<bool, ErrorDetail>>,
+         seq: &mut usize,
+         used_multi_flag: &mut bool,
+         cap: usize,
+         spawn_after: Option<Instant>| {
+            if !probe.supports_range {
+                return;
+            }
+            if let Some(at) = spawn_after
+                && Instant::now() < at
+            {
+                return;
+            }
+            while js.len() < cap {
+                let global_active = GLOBAL_ACTIVE_HTTP_CONNECTIONS.load(Ordering::Relaxed);
+                if global_active >= config.global_connection_budget {
+                    break;
+                }
+                let can_take = {
+                    let rt = runtime.lock().unwrap();
+                    !rt.planner.is_complete()
+                        && rt.planner.has_unassigned_or_splittable(config.min_block_bytes)
+                };
+                if !can_take {
+                    break;
+                }
+                let wid = format!("ramp-{}", *seq);
+                *seq += 1;
+                *used_multi_flag = true;
+                spawn_segment(js, wid, None);
+            }
+        };
 
     let try_spawn_rescue_or_endgame =
         |js: &mut JoinSet<Result<bool, ErrorDetail>>,
          seq: &mut usize,
-         used_multi_flag: &mut bool| {
-            if js.len() >= max_pool_workers || !probe.supports_range {
+         used_multi_flag: &mut bool,
+         cap: usize,
+         spawn_after: Option<Instant>| {
+            if js.len() >= cap || !probe.supports_range {
+                return;
+            }
+            if let Some(at) = spawn_after
+                && Instant::now() < at
+            {
                 return;
             }
             let elapsed_ms = {
@@ -2049,6 +2284,7 @@ where
                     let dlg = Arc::clone(&on_dialogue);
                     let uc = probe.url_credentials.clone();
                     js.spawn(async move {
+                        let _conn_guard = GlobalConnectionGuard::acquire();
                         run_endgame_shadow_worker(
                             swid,
                             lease,
@@ -2080,15 +2316,32 @@ where
             join_set.abort_all();
             break;
         }
-        {
-            let rt = runtime.lock().unwrap();
-            if rt.planner.is_complete() {
-                join_set.abort_all();
-                break;
-            }
+        let is_done = runtime.lock().unwrap().planner.is_complete();
+        if is_done {
+            join_set.abort_all();
+            break;
         }
         if join_set.is_empty() {
-            break;
+            if let Some(at) = next_spawn_allowed_at {
+                let now = Instant::now();
+                if now < at {
+                    tokio::time::sleep(at - now).await;
+                    continue;
+                }
+                next_spawn_allowed_at = None;
+                fill_pool_if_allowed(
+                    &mut join_set,
+                    &mut worker_seq,
+                    &mut used_multi,
+                    adaptive.current_cap,
+                    None,
+                );
+                if join_set.is_empty() {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
 
         tokio::select! {
@@ -2103,11 +2356,40 @@ where
                             break;
                         }
                         if first_error.is_none() {
-                            try_spawn_rescue_or_endgame(&mut join_set, &mut worker_seq, &mut used_multi);
+                            fill_pool_if_allowed(
+                                &mut join_set,
+                                &mut worker_seq,
+                                &mut used_multi,
+                                adaptive.current_cap,
+                                next_spawn_allowed_at,
+                            );
+                            try_spawn_rescue_or_endgame(
+                                &mut join_set,
+                                &mut worker_seq,
+                                &mut used_multi,
+                                adaptive.current_cap,
+                                next_spawn_allowed_at,
+                            );
                         }
                     }
                     Some(Ok(Err(err))) => {
-                        if !runtime.lock().unwrap().planner.is_complete() && first_error.is_none() {
+                        if runtime.lock().unwrap().planner.is_complete() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        if probe.supports_range
+                            && is_throttle_or_reset_error(&err)
+                            && throttle_events < MAX_THROTTLE_EVENTS_PER_TRANSFER
+                        {
+                            throttle_events += 1;
+                            let now = Instant::now();
+                            let wait_ms = err.retry_after_ms.unwrap_or(1_000).clamp(100, 30_000);
+                            adaptive.on_throttle(now, Some(wait_ms));
+                            let target_at = now + Duration::from_millis(wait_ms);
+                            next_spawn_allowed_at = Some(
+                                next_spawn_allowed_at.map_or(target_at, |cur| cur.max(target_at)),
+                            );
+                        } else if first_error.is_none() {
                             first_error = Some(err);
                             join_set.abort_all();
                             break;
@@ -2129,15 +2411,34 @@ where
                 }
             }
             _ = tick.tick() => {
-                let elapsed_ms = {
+                let (committed, splittable) = {
                     let mut rt = runtime.lock().unwrap();
                     let ms = rt.started_at.elapsed().as_millis() as u64;
                     rt.planner.sample_segment_speeds(ms);
-                    ms
+                    (
+                        rt.planner.total_committed_bytes(),
+                        rt.planner.remaining_unassigned_or_splittable_bytes(config.min_block_bytes),
+                    )
                 };
-                let _ = elapsed_ms;
                 if first_error.is_none() {
-                    try_spawn_rescue_or_endgame(&mut join_set, &mut worker_seq, &mut used_multi);
+                    let now = Instant::now();
+                    let global_active = GLOBAL_ACTIVE_HTTP_CONNECTIONS.load(Ordering::Relaxed);
+                    if adaptive.on_tick(now, committed, splittable, config.min_block_bytes, global_active) {
+                        fill_pool_if_allowed(
+                            &mut join_set,
+                            &mut worker_seq,
+                            &mut used_multi,
+                            adaptive.current_cap,
+                            next_spawn_allowed_at,
+                        );
+                    }
+                    try_spawn_rescue_or_endgame(
+                        &mut join_set,
+                        &mut worker_seq,
+                        &mut used_multi,
+                        adaptive.current_cap,
+                        next_spawn_allowed_at,
+                    );
                 }
             }
         }

@@ -2,6 +2,8 @@ use mdm_ipc::{ErrorCode, ErrorDetail};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_WORK_BLOCK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_MAX_CONNECTIONS: u8 = 8;
+pub const HARD_MAX_CONNECTIONS: u8 = 32;
 pub const MIN_RESCUE_EVICT_BYTES: u64 = 256 * 1024; // 256 KiB
 pub const MIN_RESCUE_MEDIAN_BPS: u64 = 65_536; // 64 KiB/s
 
@@ -62,7 +64,7 @@ impl SegmentPlanner {
 
     pub fn with_min_block(total_bytes: u64, max_connections: u8, min_block_bytes: u64) -> Self {
         let min_block = min_block_bytes.max(1);
-        let conns = max_connections.clamp(1, 16) as u64;
+        let conns = max_connections.clamp(1, HARD_MAX_CONNECTIONS) as u64;
         let ideal_segments = if total_bytes < min_block {
             1
         } else {
@@ -110,7 +112,7 @@ impl SegmentPlanner {
         synced: &[ByteInterval],
     ) -> Self {
         let min_block = min_block_bytes.max(1);
-        let conns = max_connections.clamp(1, 16) as usize;
+        let conns = max_connections.clamp(1, HARD_MAX_CONNECTIONS) as usize;
         if total_bytes == 0 {
             return Self::with_min_block(0, max_connections, min_block);
         }
@@ -295,6 +297,29 @@ impl SegmentPlanner {
 
     pub fn is_complete(&self) -> bool {
         self.segments.iter().all(|s| s.committed_offset >= s.end)
+    }
+
+    pub fn has_unassigned_or_splittable(&self, min_block: u64) -> bool {
+        let min_split = min_block.saturating_mul(2);
+        self.segments.iter().any(|s| {
+            let rem = s.end.saturating_sub(s.committed_offset);
+            (rem > 0 && s.active_worker.is_none()) || rem >= min_split
+        })
+    }
+
+    pub fn remaining_unassigned_or_splittable_bytes(&self, min_block: u64) -> u64 {
+        let min_split = min_block.saturating_mul(2);
+        self.segments
+            .iter()
+            .filter_map(|s| {
+                let rem = s.end.saturating_sub(s.committed_offset);
+                if (rem > 0 && s.active_worker.is_none()) || rem >= min_split {
+                    Some(rem)
+                } else {
+                    None
+                }
+            })
+            .sum()
     }
 
     /// Leases the next incomplete unassigned segment, or dynamically splits the highest-ETA tail.

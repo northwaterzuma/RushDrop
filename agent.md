@@ -49,7 +49,7 @@
 ## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
 
 ### 1. `task` —— 下载任务全生命周期管理
-- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..32>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
   - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
   - **支持协议与认证**：
     - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
@@ -83,7 +83,7 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `enable_high_concurrency_cap`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
 - `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set clipboard_monitor_enabled true` 开关剪贴板链接自动弹框，`config set browser_auto_start_without_dialog false` 控制浏览器点击后弹窗确认或静默直下，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）

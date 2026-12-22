@@ -172,6 +172,7 @@ pub struct RustCatchDesktopApp {
     pub state_store: Option<JsonWalStore>,
     pub log_store: Arc<SiteLogStore>,
     pub default_max_connections: u8,
+    pub enable_high_concurrency_cap: bool,
     pub network_mode: String,
     pub proxy_url: Option<String>,
     pub default_download_dir: Option<String>,
@@ -190,6 +191,7 @@ pub struct RustCatchDesktopApp {
     pub fonts_applied_system_cjk: bool,
     pub options_use_system_cjk_font: bool,
     pub options_max_connections: u8,
+    pub options_enable_high_concurrency_cap: bool,
     pub options_network_mode: String,
     pub options_close_to_tray: bool,
     pub launch_at_startup: bool,
@@ -304,6 +306,7 @@ impl Default for RustCatchDesktopApp {
             state_store: None,
             log_store,
             default_max_connections: 8,
+            enable_high_concurrency_cap: false,
             network_mode: "system".to_string(),
             proxy_url: None,
             default_download_dir: None,
@@ -322,6 +325,7 @@ impl Default for RustCatchDesktopApp {
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
             options_max_connections: 8,
+            options_enable_high_concurrency_cap: false,
             options_network_mode: "system".to_string(),
             options_close_to_tray: true,
             launch_at_startup: false,
@@ -556,6 +560,7 @@ impl RustCatchDesktopApp {
             state_store: Some(state_store.clone()),
             log_store: Arc::clone(&log_store),
             default_max_connections: 8,
+            enable_high_concurrency_cap: false,
             network_mode: "system".to_string(),
             proxy_url: None,
             default_download_dir: None,
@@ -574,6 +579,7 @@ impl RustCatchDesktopApp {
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
             options_max_connections: 8,
+            options_enable_high_concurrency_cap: false,
             options_network_mode: "system".to_string(),
             options_close_to_tray: true,
             launch_at_startup: false,
@@ -669,7 +675,8 @@ impl RustCatchDesktopApp {
                 );
                 app.add_url_history = persisted.add_url_history.clone();
                 app.close_to_tray = persisted.close_to_tray;
-                app.default_max_connections = persisted.default_max_connections.clamp(1, 16);
+                app.default_max_connections = persisted.default_max_connections.clamp(1, 32);
+                app.enable_high_concurrency_cap = persisted.enable_high_concurrency_cap;
                 app.network_mode = persisted.network_mode.clone();
                 app.proxy_url = persisted.proxy_url.clone();
                 app.ytdlp_cookies_file = persisted.ytdlp_cookies_file.clone();
@@ -745,6 +752,7 @@ impl RustCatchDesktopApp {
             close_to_tray: self.close_to_tray,
             global_rate_limit_bps: self.worker.global_rate_limit(),
             default_max_connections: self.default_max_connections,
+            enable_high_concurrency_cap: self.enable_high_concurrency_cap,
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
@@ -828,7 +836,7 @@ impl RustCatchDesktopApp {
             output_dir: task.output.directory_ref.clone(),
             media_intent: task.media_intent.clone(),
             engine_mode: DownloadEngineMode::Auto,
-            max_connections: self.default_max_connections.clamp(1, 16),
+            max_connections: self.default_max_connections.clamp(1, 32),
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
@@ -1720,7 +1728,8 @@ impl RustCatchDesktopApp {
         self.options_ytdlp_cookies_from_browser =
             self.ytdlp_cookies_from_browser.clone().unwrap_or_default();
         self.options_use_system_cjk_font = self.use_system_cjk_font;
-        self.options_max_connections = self.default_max_connections.clamp(1, 16);
+        self.options_max_connections = self.default_max_connections.clamp(1, 32);
+        self.options_enable_high_concurrency_cap = self.enable_high_concurrency_cap;
         self.options_network_mode = if self.network_mode == "proxy" {
             "manual".to_string()
         } else {
@@ -2416,7 +2425,8 @@ impl RustCatchDesktopApp {
             }
         }
         self.default_download_dir = normalized_dir;
-        self.default_max_connections = default_max_connections.clamp(1, 16);
+        let cap = if self.enable_high_concurrency_cap { 32 } else { 16 };
+        self.default_max_connections = default_max_connections.clamp(1, cap);
         self.worker.set_global_rate_limit(global_rate_limit_bps);
         self.network_mode = match network_mode.trim() {
             "direct" | "manual" | "system" => network_mode.trim().to_string(),

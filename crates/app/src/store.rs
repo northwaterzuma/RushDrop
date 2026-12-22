@@ -77,6 +77,8 @@ pub struct PersistedState {
     pub lan_drop_port: u16,
     #[serde(default)]
     pub lan_drop_token: Option<String>,
+    #[serde(default)]
+    pub enable_high_concurrency_cap: bool,
 }
 
 impl Default for PersistedState {
@@ -110,6 +112,7 @@ impl Default for PersistedState {
             lan_drop_enabled: false,
             lan_drop_port: default_lan_drop_port(),
             lan_drop_token: None,
+            enable_high_concurrency_cap: false,
         }
     }
 }

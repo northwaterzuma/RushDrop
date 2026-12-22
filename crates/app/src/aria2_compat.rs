@@ -21,7 +21,7 @@ use mdm_ipc::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,9 +105,6 @@ impl Aria2RpcServer {
 
         let listener = TcpListener::bind(format!("{}:{}", effective_host, port))
             .map_err(|e| format!("Failed to bind aria2 RPC on {}:{}: {}", effective_host, port, e))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Failed to set nonblocking on aria2 RPC socket: {}", e))?;
         let bound_port = listener
             .local_addr()
             .map_err(|e| format!("Failed to read aria2 RPC local_addr: {}", e))?
@@ -123,6 +120,10 @@ impl Aria2RpcServer {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_nodelay(true);
                         let tx_c = tx.clone();
                         let sec_c = Arc::clone(&secret_arc);
                         let orig_c = Arc::clone(&origins_arc);
@@ -139,11 +140,10 @@ impl Aria2RpcServer {
                             );
                         });
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
-                    }
                     Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
                 }
             }
@@ -164,6 +164,14 @@ impl Aria2RpcServer {
 impl Drop for Aria2RpcServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let wake_host = match self.bind_host.as_str() {
+            "0.0.0.0" | "" => "127.0.0.1",
+            "::" | "[::]" => "[::1]",
+            other => other,
+        };
+        if let Ok(addr) = format!("{}:{}", wake_host, self.port).parse() {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

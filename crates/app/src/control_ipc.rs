@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uuid::Uuid;
@@ -118,12 +118,20 @@ fn write_endpoint_file(path: &Path, info: &EndpointInfo) -> std::io::Result<()> 
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct FastReadSnapshot {
+    pub pid: u32,
+    pub task_count: usize,
+    pub queue_running: bool,
+}
+
 pub struct ControlIpcServer {
     endpoint_path: PathBuf,
     token: String,
     pid: u32,
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    fast_read: Arc<RwLock<Option<FastReadSnapshot>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -135,7 +143,6 @@ impl ControlIpcServer {
     ) -> std::io::Result<(Self, Receiver<PendingIpcCall>)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let token = generate_secret_token();
         let pid = std::process::id();
@@ -152,24 +159,32 @@ impl ControlIpcServer {
 
         let (call_tx, call_rx) = mpsc::channel::<PendingIpcCall>();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let fast_read = Arc::new(RwLock::new(None));
 
         let srv_shutdown = Arc::clone(&shutdown);
+        let srv_fast = Arc::clone(&fast_read);
         let srv_token = token.clone();
         let accept_thread = thread::spawn(move || {
             while !srv_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if srv_shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_nodelay(true);
                         let tx = call_tx.clone();
                         let tok = srv_token.clone();
                         let wake = on_wake.clone();
+                        let fast = Arc::clone(&srv_fast);
                         thread::spawn(move || {
-                            handle_connection(stream, &tok, &tx, wake);
+                            handle_connection(stream, &tok, &tx, wake, &fast);
                         });
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
+                    Err(_) => {
+                        if srv_shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
-                    Err(_) => break,
                 }
             }
         });
@@ -181,6 +196,7 @@ impl ControlIpcServer {
                 pid,
                 addr,
                 shutdown,
+                fast_read,
                 accept_thread: Some(accept_thread),
             },
             call_rx,
@@ -190,11 +206,18 @@ impl ControlIpcServer {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+
+    pub fn update_fast_snapshot(&self, snap: FastReadSnapshot) {
+        if let Ok(mut guard) = self.fast_read.write() {
+            *guard = Some(snap);
+        }
+    }
 }
 
 impl Drop for ControlIpcServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -209,41 +232,72 @@ impl Drop for ControlIpcServer {
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     expected_token: &str,
     call_tx: &Sender<PendingIpcCall>,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    fast_read: &RwLock<Option<FastReadSnapshot>>,
 ) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let resp = match read_and_dispatch(&mut stream, expected_token, call_tx, on_wake) {
-        Ok(r) => r,
-        Err(r) => r,
+    let Ok(write_half) = stream.try_clone() else {
+        return;
     };
-    if let Ok(mut json) = serde_json::to_string(&resp) {
-        json.push('\n');
-        let _ = stream.write_all(json.as_bytes());
-        let _ = stream.flush();
+    let mut writer = write_half;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    // Support both legacy one-shot TCP clients and zero-handshake keep-alive pipelines (MCP/NMHost/batch).
+    loop {
+        line.clear();
+        let read_res = (&mut reader)
+            .take((MAX_FRAME_BYTES + 2) as u64)
+            .read_line(&mut line);
+        match read_res {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if line.is_empty() {
+                    break;
+                }
+                let err_resp = IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Failed to read IPC frame: {}", e),
+                );
+                if let Ok(mut json) = serde_json::to_string(&err_resp) {
+                    json.push('\n');
+                    let _ = writer.write_all(json.as_bytes());
+                    let _ = writer.flush();
+                }
+                break;
+            }
+        }
+        let resp = match dispatch_frame_line(&line, expected_token, call_tx, on_wake.clone(), fast_read) {
+            Ok(r) => r,
+            Err(r) => r,
+        };
+        if let Ok(mut json) = serde_json::to_string(&resp) {
+            json.push('\n');
+            if writer.write_all(json.as_bytes()).is_err() || writer.flush().is_err() {
+                break;
+            }
+        } else {
+            break;
+        }
     }
 }
 
-fn read_and_dispatch(
-    stream: &mut TcpStream,
+fn dispatch_frame_line(
+    line: &str,
     expected_token: &str,
     call_tx: &Sender<PendingIpcCall>,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    fast_read: &RwLock<Option<FastReadSnapshot>>,
 ) -> Result<IpcResponse, IpcResponse> {
-    let mut line = String::new();
-    let mut limited = BufReader::new(stream.try_clone().map_err(|e| {
-        IpcResponse::err(10, ErrorCode::InternalError, format!("Stream clone failed: {}", e))
-    })?)
-    .take((MAX_FRAME_BYTES + 2) as u64);
-
-    limited.read_line(&mut line).map_err(|e| {
-        IpcResponse::err(2, ErrorCode::InvalidRequest, format!("Failed to read IPC frame: {}", e))
-    })?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Err(IpcResponse::err(2, ErrorCode::InvalidRequest, "Empty IPC request"));
@@ -271,6 +325,17 @@ fn read_and_dispatch(
             ErrorCode::PermissionDenied,
             "Invalid IPC control token",
         ));
+    }
+
+    if req.command == "daemon.status"
+        && let Ok(guard) = fast_read.read()
+        && let Some(ref snap) = *guard
+    {
+        return Ok(IpcResponse::ok(serde_json::json!({
+            "pid": snap.pid,
+            "task_count": snap.task_count,
+            "queue_running": snap.queue_running,
+        })));
     }
 
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -322,6 +387,7 @@ impl ControlIpcClient {
         let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
             IpcClientError::ServiceUnreachable(format!("Failed to connect to {}: {}", addr, e))
         })?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 

@@ -16,7 +16,7 @@ use mdm_ipc::ErrorCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1679,7 +1679,6 @@ impl LanDropServer {
         let bind_addr = format!("{}:{}", bind_host, port);
         let listener = TcpListener::bind(&bind_addr)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let (call_tx, call_rx) = mpsc::channel::<PendingIpcCall>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1692,6 +1691,10 @@ impl LanDropServer {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, peer)) => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = stream.set_nodelay(true);
                             let tok = token.clone();
                             let lim = Arc::clone(&limiter);
                             let tx = call_tx.clone();
@@ -1708,14 +1711,10 @@ impl LanDropServer {
                                 );
                             });
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(40));
-                        }
                         Err(_) => {
                             if stop_flag.load(Ordering::Acquire) {
                                 break;
                             }
-                            thread::sleep(Duration::from_millis(60));
                         }
                     }
                 }
@@ -1747,6 +1746,17 @@ impl LanDropServer {
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.accept_thread.take() {
+            let wake_ip = if self.addr.ip().is_unspecified() {
+                if self.addr.is_ipv6() {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                } else {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                }
+            } else {
+                self.addr.ip()
+            };
+            let wake_addr = SocketAddr::new(wake_ip, self.addr.port());
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
             let _ = handle.join();
         }
     }

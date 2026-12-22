@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use mdm_app::RustCatchDesktopApp;
-use mdm_app::clipboard::{ClipboardWatcher, extract_downloadable_clipboard_url};
+use mdm_app::clipboard::{
+    ClipboardWatcher, extract_downloadable_clipboard_url, spawn_clipboard_listener,
+};
 use mdm_app::theme::format_speed;
 use mdm_app::tray::{
     TrayEvent, find_current_thread_window_by_title, native_hide_window, native_post_close_window,
@@ -80,6 +82,7 @@ impl eframe::App for SharedDesktopApp {
 fn spawn_background_reactor(
     shared: Arc<Mutex<RustCatchDesktopApp>>,
     reactor_rx: mpsc::Receiver<()>,
+    wake_cb: Arc<dyn Fn() + Send + Sync>,
     main_hwnd: Arc<AtomicUsize>,
     egui_ctx: egui::Context,
 ) {
@@ -87,14 +90,28 @@ fn spawn_background_reactor(
         .name("rushdrop-reactor".to_string())
         .spawn(move || {
             let mut clipboard = ClipboardWatcher::new();
+            let clip_listener = spawn_clipboard_listener(wake_cb);
+            let has_event_clip = clip_listener.is_some();
+            let mut countdown_active = false;
+
             loop {
-                match reactor_rx.recv_timeout(std::time::Duration::from_millis(400)) {
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                if countdown_active {
+                    match reactor_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                } else if !has_event_clip {
+                    // Fallback on platforms without OS clipboard push notifications.
+                    match reactor_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                } else if reactor_rx.recv().is_err() {
+                    break;
                 }
                 while reactor_rx.try_recv().is_ok() {}
 
-                let (should_quit, should_show, should_hide) = {
+                let (should_quit, should_show, should_hide, needs_ui_repaint) = {
                     let mut app = shared.lock().unwrap();
                     app.drain_worker_events();
                     let ipc_stop = app.drain_ipc_requests();
@@ -151,9 +168,13 @@ fn spawn_background_reactor(
                         }
                     }
 
+                    app.sync_fast_ipc_snapshot();
+                    countdown_active = app.shutdown_countdown.active;
+
                     let should_quit = ipc_stop || app.force_quit;
                     let should_show = std::mem::take(&mut app.pending_show_window);
                     let should_hide = std::mem::take(&mut app.pending_hide_window);
+                    let visible = !app.hidden_to_tray || app.open_dialog.is_some();
                     if should_quit {
                         for id in app.coordinator.tasks.keys().cloned().collect::<Vec<_>>() {
                             app.worker.cancel(&id);
@@ -167,7 +188,7 @@ fn spawn_background_reactor(
                         app.lan_drop_rx = None;
                         app.ipc_server = None;
                     }
-                    (should_quit, should_show, should_hide)
+                    (should_quit, should_show, should_hide, visible)
                 };
 
                 let hwnd = main_hwnd.load(Ordering::Acquire);
@@ -175,7 +196,7 @@ fn spawn_background_reactor(
                     native_post_close_window(hwnd);
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     egui_ctx.request_repaint();
-                    thread::sleep(std::time::Duration::from_millis(250));
+                    thread::sleep(std::time::Duration::from_millis(50));
                     std::process::exit(0);
                 }
                 if should_show {
@@ -187,7 +208,7 @@ fn spawn_background_reactor(
                 } else if should_hide {
                     native_hide_window(hwnd);
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                } else {
+                } else if needs_ui_repaint {
                     egui_ctx.request_repaint();
                 }
             }
@@ -249,16 +270,16 @@ fn main() -> eframe::Result<()> {
             app.applied_theme_mode = Some((app.theme_mode, sys_dark));
 
             let (reactor_tx, reactor_rx) = mpsc::channel::<()>();
-            let wake_ctx = cc.egui_ctx.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = reactor_tx.send(());
-                wake_ctx.request_repaint();
             });
 
             app.worker.set_wake_callback(Arc::clone(&wake_cb));
             app.attach_system_tray(Some(Arc::clone(&wake_cb)));
             app.hidden_to_tray = start_minimized;
-            if let Err(err) = app.attach_ipc_server(&data_dir, &log_dir, Some(wake_cb)) {
+            if let Err(err) =
+                app.attach_ipc_server(&data_dir, &log_dir, Some(Arc::clone(&wake_cb)))
+            {
                 app.log_store.append_daemon(
                     "error",
                     "ipc",
@@ -273,6 +294,7 @@ fn main() -> eframe::Result<()> {
             spawn_background_reactor(
                 Arc::clone(&shared),
                 reactor_rx,
+                wake_cb,
                 Arc::clone(&main_hwnd),
                 cc.egui_ctx.clone(),
             );

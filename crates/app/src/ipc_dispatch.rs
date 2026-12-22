@@ -105,6 +105,16 @@ fn parse_engine_mode(raw: Option<&str>) -> Result<DownloadEngineMode, IpcRespons
 }
 
 impl RustCatchDesktopApp {
+    pub fn sync_fast_ipc_snapshot(&self) {
+        if let Some(ref srv) = self.ipc_server {
+            srv.update_fast_snapshot(crate::control_ipc::FastReadSnapshot {
+                pid: std::process::id(),
+                task_count: self.coordinator.tasks.len(),
+                queue_running: self.queue_running,
+            });
+        }
+    }
+
     pub fn attach_ipc_server(
         &mut self,
         data_dir: &Path,
@@ -115,6 +125,7 @@ impl RustCatchDesktopApp {
         let (server, rx) = ControlIpcServer::start(data_dir, log_dir, on_wake)?;
         self.ipc_server = Some(server);
         self.ipc_rx = Some(rx);
+        self.sync_fast_ipc_snapshot();
         if self.lan_drop_enabled {
             let _ = self.apply_lan_drop_state(true, self.lan_drop_port, None);
         }
@@ -219,6 +230,7 @@ impl RustCatchDesktopApp {
             };
             let _ = call.reply_tx.send(resp);
         }
+        self.sync_fast_ipc_snapshot();
         self.pending_shutdown
     }
 
@@ -2660,7 +2672,12 @@ pub fn run_headless_daemon_with_options(
         app.lan_drop_enabled = true;
     }
 
-    app.attach_ipc_server(&data_dir, &log_dir, None)?;
+    let (reactor_tx, reactor_rx) = std::sync::mpsc::channel::<()>();
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = reactor_tx.send(());
+    });
+    app.worker.set_wake_callback(Arc::clone(&wake_cb));
+    app.attach_ipc_server(&data_dir, &log_dir, Some(Arc::clone(&wake_cb)))?;
     if enable_lan {
         let bind_host = std::env::var("RUSHDROP_LAN_DROP_BIND")
             .ok()
@@ -2712,8 +2729,17 @@ pub fn run_headless_daemon_with_options(
 
     while !app.pending_shutdown {
         app.drain_worker_events();
-        app.drain_ipc_requests();
-        std::thread::sleep(Duration::from_millis(20));
+        if app.drain_ipc_requests() {
+            break;
+        }
+        app.sync_fast_ipc_snapshot();
+        if app.shutdown_countdown.active {
+            let _ = app.tick_shutdown_countdown();
+            let _ = reactor_rx.recv_timeout(Duration::from_secs(1));
+        } else if reactor_rx.recv().is_err() {
+            break;
+        }
+        while reactor_rx.try_recv().is_ok() {}
     }
 
     app.lan_drop_server = None;

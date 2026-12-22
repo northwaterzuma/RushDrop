@@ -1039,6 +1039,7 @@ impl RustCatchDesktopApp {
                 }
             }
         }
+        self.sync_fast_ipc_snapshot();
     }
 
     pub fn record_worker_event(&mut self, event: WorkerEvent) {

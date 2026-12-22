@@ -3,6 +3,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const installEl = document.getElementById("install-cmd");
   const listEl = document.getElementById("candidate-list");
   const toggleEl = document.getElementById("toggle-intercept");
+  const barModeEl = document.getElementById("select-bar-mode");
   const msgEl = document.getElementById("action-msg");
   const pageBtn = document.getElementById("btn-download-page");
   const syncCookiesBtn = document.getElementById("btn-sync-cookies");
@@ -167,6 +168,25 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         }
       );
+    });
+  }
+
+  if (barModeEl && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get({ floatingBarTriggerMode: "always" }, (res) => {
+      if (res && res.floatingBarTriggerMode === "hover") {
+        barModeEl.value = "hover";
+      } else {
+        barModeEl.value = "always";
+      }
+    });
+    barModeEl.addEventListener("change", () => {
+      const mode = barModeEl.value === "hover" ? "hover" : "always";
+      chrome.storage.local.set({ floatingBarTriggerMode: mode });
+      msgEl.className = "";
+      msgEl.textContent =
+        mode === "hover"
+          ? "视频浮动条已设为仅悬停时显示"
+          : "视频浮动条已设为始终显示";
     });
   }
 

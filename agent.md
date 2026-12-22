@@ -84,8 +84,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `enable_high_concurrency_cap`, `hf_endpoint`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
-- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set clipboard_monitor_enabled true` 开关剪贴板链接自动弹框，`config set browser_auto_start_without_dialog false` 控制浏览器点击后弹窗确认或静默直下，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `enable_high_concurrency_cap`, `hf_endpoint`, `theme_mode`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `clipboard_monitor_enabled`, `browser_auto_start_without_dialog`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set theme_mode dark` 切换主题为 `light|dark|system` 默认 `light`，`config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set clipboard_monitor_enabled true` 开关剪贴板链接自动弹框，`config set browser_auto_start_without_dialog false` 控制浏览器点击后弹窗确认或静默直下，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。

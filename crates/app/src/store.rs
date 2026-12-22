@@ -184,6 +184,8 @@ pub struct PersistedState {
     pub aria2_rpc_port: u16,
     #[serde(default)]
     pub aria2_allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub theme_mode: crate::theme::ThemeMode,
 }
 
 impl Default for PersistedState {
@@ -222,6 +224,7 @@ impl Default for PersistedState {
             aria2_rpc_enabled: false,
             aria2_rpc_port: default_aria2_rpc_port(),
             aria2_allowed_origins: Vec::new(),
+            theme_mode: crate::theme::ThemeMode::Light,
         }
     }
 }

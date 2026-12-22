@@ -65,6 +65,12 @@ impl eframe::App for RustCatchDesktopApp {
             crate::fonts::install_chinese_font_with_option(ctx, desired_cjk);
             self.fonts_applied_system_cjk = desired_cjk;
         }
+        let sys_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        if self.applied_theme_mode != Some((self.theme_mode, sys_dark)) {
+            crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+            self.applied_theme_mode = Some((self.theme_mode, sys_dark));
+        }
+        let pal = crate::theme::palette(ctx.style().visuals.dark_mode);
         let mut action: Option<AppAction> = None;
         let _ = self.tick_shutdown_countdown();
         if self.shutdown_countdown.active {
@@ -74,9 +80,9 @@ impl eframe::App for RustCatchDesktopApp {
         egui::TopBottomPanel::top("idm_menu_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(crate::theme::IdmTheme::HEADER_BG)
+                    .fill(pal.header_bg)
                     .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                    .stroke(egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, pal.border)),
             )
             .show(ctx, |ui| {
                 if self.shutdown_countdown.active {
@@ -224,9 +230,9 @@ impl eframe::App for RustCatchDesktopApp {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (q_text, q_color) = if self.queue_running {
-                                ("● 队列运行中", crate::theme::IdmTheme::STATUS_RUNNING)
+                                ("● 队列运行中", pal.status_running)
                             } else {
-                                ("○ 队列已停止", crate::theme::IdmTheme::TEXT_SECONDARY)
+                                ("○ 队列已停止", pal.text_secondary)
                             };
                             ui.colored_label(q_color, q_text);
                         });
@@ -237,9 +243,9 @@ impl eframe::App for RustCatchDesktopApp {
         egui::TopBottomPanel::top("idm_toolbar")
             .frame(
                 egui::Frame::none()
-                    .fill(crate::theme::IdmTheme::PANEL_BG)
+                    .fill(pal.panel_bg)
                     .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-                    .stroke(egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, pal.border)),
             )
             .show(ctx, |ui| {
                 let selected: Vec<TaskSnapshot> = self
@@ -490,6 +496,8 @@ impl RustCatchDesktopApp {
         let reopen = dialog.clone();
         let mut keep_open = true;
         let mut next_dialog: Option<UiDialog> = None;
+        let sys_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        let pal = crate::theme::palette(ctx.style().visuals.dark_mode);
 
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("modal_backdrop"))
@@ -837,6 +845,8 @@ impl RustCatchDesktopApp {
                 let mut clear_synced_cookies_clicked = false;
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
+                let mut theme_mode_draft = self.options_theme_mode;
+                let prev_theme_mode_draft = theme_mode_draft;
                 let mut launch_at_startup = self.options_launch_at_startup;
                 let mut clipboard_monitor = self.options_clipboard_monitor_enabled;
                 let mut browser_auto_start = self.options_browser_auto_start_without_dialog;
@@ -902,7 +912,7 @@ impl RustCatchDesktopApp {
                                                     );
                                                 } else {
                                                     ui.colored_label(
-                                                        crate::theme::IdmTheme::TEXT_SECONDARY,
+                                                        pal.text_secondary,
                                                         "ℹ 目录不存在，保存时将自动创建",
                                                     );
                                                 }
@@ -1045,6 +1055,24 @@ impl RustCatchDesktopApp {
                                                 });
                                             ui.weak("提示：Windows Chrome/Edge 127+ 受应用绑定加密限制，直接读取常失败；建议优先使用扩展一键同步");
                                         });
+                                        ui.end_row();
+                                        ui.label("主题模式");
+                                        egui::ComboBox::from_id_salt("options_theme_mode_combo")
+                                            .selected_text(theme_mode_draft.label())
+                                            .width(220.0)
+                                            .show_ui(ui, |ui| {
+                                                for mode in [
+                                                    crate::theme::ThemeMode::Light,
+                                                    crate::theme::ThemeMode::Dark,
+                                                    crate::theme::ThemeMode::System,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut theme_mode_draft,
+                                                        mode,
+                                                        mode.label(),
+                                                    );
+                                                }
+                                            });
                                         ui.end_row();
                                     });
 
@@ -1234,7 +1262,7 @@ impl RustCatchDesktopApp {
                                 let save_btn = egui::Button::new(
                                     egui::RichText::new("保存并应用").color(egui::Color32::WHITE),
                                 )
-                                .fill(crate::theme::IdmTheme::ACCENT_BLUE);
+                                .fill(pal.accent_blue);
                                 if ui.add(save_btn).clicked() {
                                     save = true;
                                 }
@@ -1257,6 +1285,12 @@ impl RustCatchDesktopApp {
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
+                self.options_theme_mode = theme_mode_draft;
+                if theme_mode_draft != prev_theme_mode_draft {
+                    self.theme_mode = theme_mode_draft;
+                    crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+                    self.applied_theme_mode = Some((self.theme_mode, sys_dark));
+                }
                 self.options_clipboard_monitor_enabled = clipboard_monitor;
                 self.options_browser_auto_start_without_dialog = browser_auto_start;
                 self.options_notify_desktop = notify_desktop;
@@ -1319,6 +1353,9 @@ impl RustCatchDesktopApp {
                     }
                 }
                 if save {
+                    self.theme_mode = self.options_theme_mode;
+                    crate::theme::apply_idm_theme(ctx, self.theme_mode, sys_dark);
+                    self.applied_theme_mode = Some((self.theme_mode, sys_dark));
                     if let Ok(ep) = mdm_tools::validate_hf_endpoint(&self.options_hf_endpoint) {
                         self.hf_endpoint = ep.clone();
                         self.options_hf_endpoint = ep;
@@ -1930,7 +1967,7 @@ impl RustCatchDesktopApp {
                                 );
                             } else {
                                 ui.colored_label(
-                                    crate::theme::IdmTheme::TEXT_SECONDARY,
+                                    pal.text_secondary,
                                     "○ 已关闭（默认关闭，按需开启）",
                                 );
                             }
@@ -1973,7 +2010,7 @@ impl RustCatchDesktopApp {
                                     painter.rect_stroke(
                                         rect,
                                         4.0,
-                                        egui::Stroke::new(1.0, crate::theme::IdmTheme::BORDER),
+                                        egui::Stroke::new(1.0, pal.border),
                                     );
                                     for r in 0..w {
                                         for c in 0..w {

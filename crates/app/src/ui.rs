@@ -194,6 +194,9 @@ pub struct RustCatchDesktopApp {
     pub use_system_cjk_font: bool,
     pub fonts_applied_system_cjk: bool,
     pub options_use_system_cjk_font: bool,
+    pub theme_mode: crate::theme::ThemeMode,
+    pub options_theme_mode: crate::theme::ThemeMode,
+    pub applied_theme_mode: Option<(crate::theme::ThemeMode, Option<bool>)>,
     pub options_max_connections: u8,
     pub options_enable_high_concurrency_cap: bool,
     pub options_network_mode: String,
@@ -337,6 +340,9 @@ impl Default for RustCatchDesktopApp {
             use_system_cjk_font: false,
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
+            theme_mode: crate::theme::ThemeMode::Light,
+            options_theme_mode: crate::theme::ThemeMode::Light,
+            applied_theme_mode: None,
             options_max_connections: 8,
             options_enable_high_concurrency_cap: false,
             options_network_mode: "system".to_string(),
@@ -600,6 +606,9 @@ impl RustCatchDesktopApp {
             use_system_cjk_font: false,
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
+            theme_mode: crate::theme::ThemeMode::Light,
+            options_theme_mode: crate::theme::ThemeMode::Light,
+            applied_theme_mode: None,
             options_max_connections: 8,
             options_enable_high_concurrency_cap: false,
             options_network_mode: "system".to_string(),
@@ -719,6 +728,8 @@ impl RustCatchDesktopApp {
                 app.aria2_rpc_port = persisted.aria2_rpc_port;
                 app.aria2_allowed_origins = persisted.aria2_allowed_origins.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
+                app.theme_mode = persisted.theme_mode;
+                app.options_theme_mode = persisted.theme_mode;
                 app.launch_at_startup = persisted.launch_at_startup;
                 app.category_rules = normalize_category_rules(&persisted.category_rules);
                 app.completion_action = persisted.completion_action.clone();
@@ -794,6 +805,7 @@ impl RustCatchDesktopApp {
             aria2_rpc_enabled: self.aria2_rpc_enabled,
             aria2_rpc_port: self.aria2_rpc_port,
             aria2_allowed_origins: self.aria2_allowed_origins.clone(),
+            theme_mode: self.theme_mode,
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
             category_rules: self.category_rules.clone(),
@@ -1827,6 +1839,7 @@ impl RustCatchDesktopApp {
         self.options_ytdlp_cookies_from_browser =
             self.ytdlp_cookies_from_browser.clone().unwrap_or_default();
         self.options_use_system_cjk_font = self.use_system_cjk_font;
+        self.options_theme_mode = self.theme_mode;
         self.options_max_connections = self.default_max_connections.clamp(1, 32);
         self.options_enable_high_concurrency_cap = self.enable_high_concurrency_cap;
         self.options_network_mode = if self.network_mode == "proxy" {

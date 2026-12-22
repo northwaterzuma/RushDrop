@@ -1474,6 +1474,7 @@ impl RustCatchDesktopApp {
             "ytdlp_cookies_from_browser": self.ytdlp_cookies_from_browser,
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "use_system_cjk_font": self.use_system_cjk_font,
+            "theme_mode": self.theme_mode.as_str(),
             "launch_at_startup": self.launch_at_startup,
             "clipboard_monitor_enabled": self.clipboard_monitor_enabled,
             "browser_auto_start_without_dialog": self.browser_auto_start_without_dialog,
@@ -1608,6 +1609,19 @@ impl RustCatchDesktopApp {
                 Ok(b) => self.use_system_cjk_font = b,
                 Err(_) => {
                     return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
+            "theme_mode" => match crate::theme::ThemeMode::parse_str(raw_val) {
+                Some(mode) => {
+                    self.theme_mode = mode;
+                    self.options_theme_mode = mode;
+                }
+                None => {
+                    return IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Expected light|dark|system",
+                    )
                 }
             },
             "launch_at_startup" => match raw_val.parse::<bool>() {

@@ -241,7 +241,12 @@ fn main() -> eframe::Result<()> {
                 app.use_system_cjk_font || mdm_app::fonts::env_requests_system_cjk_font();
             mdm_app::fonts::install_chinese_font_with_option(&cc.egui_ctx, effective_cjk);
             app.fonts_applied_system_cjk = effective_cjk;
-            mdm_app::theme::apply_idm_light_theme(&cc.egui_ctx);
+            let sys_dark = cc
+                .egui_ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark);
+            mdm_app::theme::apply_idm_theme(&cc.egui_ctx, app.theme_mode, sys_dark);
+            app.applied_theme_mode = Some((app.theme_mode, sys_dark));
 
             let (reactor_tx, reactor_rx) = mpsc::channel::<()>();
             let wake_ctx = cc.egui_ctx.clone();

@@ -4,7 +4,7 @@
 //! 保证 5,000+ 任务列表下仍保持恒定帧时间（O(visible_rows)）。
 
 use crate::model::TaskRecord;
-use crate::theme::{IdmTheme, format_bytes, format_eta, format_speed, snap_px, state_badge};
+use crate::theme::{format_bytes, format_eta, format_speed, palette_for_ui, snap_px, state_badge_for};
 use crate::ui::AppAction;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{self, Align2, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -283,6 +283,8 @@ pub fn show_task_table(
     table_state: &mut TaskTableState,
 ) -> Option<AppAction> {
     let mut action: Option<AppAction> = None;
+    let dark_mode = ui.visuals().dark_mode;
+    let pal = palette_for_ui(ui);
     let ppp = ui.ctx().pixels_per_point();
     let visible_ids = build_sorted_visible_ids(
         tasks,
@@ -310,14 +312,14 @@ pub fn show_task_table(
         ui.allocate_exact_size(Vec2::new(total_width, HEADER_HEIGHT), Sense::hover());
     {
         let painter = ui.painter_at(header_rect);
-        painter.rect_filled(header_rect, Rounding::ZERO, IdmTheme::HEADER_BG);
+        painter.rect_filled(header_rect, Rounding::ZERO, pal.header_bg);
         let border_y = snap_px(header_rect.bottom() - 0.5, ppp);
         painter.line_segment(
             [
                 Pos2::new(header_rect.left(), border_y),
                 Pos2::new(header_rect.right(), border_y),
             ],
-            Stroke::new(1.0, IdmTheme::BORDER),
+            Stroke::new(1.0, pal.border),
         );
 
         let headers: [(&str, Option<TaskSortColumn>, bool); 6] = [
@@ -344,9 +346,9 @@ pub fn show_task_table(
             };
             let font = FontId::new(12.0, FontFamily::Proportional);
             if *right_align {
-                paint_right_cell(ui, &painter, cell_rect, &title, font, IdmTheme::TEXT_PRIMARY);
+                paint_right_cell(ui, &painter, cell_rect, &title, font, pal.text_primary);
             } else {
-                paint_left_cell(ui, &painter, cell_rect, &title, font, IdmTheme::TEXT_PRIMARY);
+                paint_left_cell(ui, &painter, cell_rect, &title, font, pal.text_primary);
             }
 
             if let Some(sc) = *sort_col {
@@ -368,7 +370,7 @@ pub fn show_task_table(
                         Pos2::new(sep_x, header_rect.top() + 4.0),
                         Pos2::new(sep_x, header_rect.bottom() - 4.0),
                     ],
-                    Stroke::new(1.0, IdmTheme::BORDER),
+                    Stroke::new(1.0, pal.border),
                 );
                 let drag_rect = Rect::from_center_size(
                     Pos2::new(sep_x, header_rect.center().y),
@@ -403,7 +405,7 @@ pub fn show_task_table(
                     "暂无下载任务 — 粘贴直链或视频地址即可高速分段下载"
                 })
                 .size(14.0)
-                .color(IdmTheme::TEXT_SECONDARY),
+                .color(pal.text_secondary),
             );
             ui.add_space(10.0);
             if !table_state.search_query.trim().is_empty() {
@@ -435,13 +437,13 @@ pub fn show_task_table(
                     let is_selected = selected_task_ids.iter().any(|id| id == task_id);
 
                     let bg = if is_selected {
-                        IdmTheme::ROW_SELECTED_BG
+                        pal.row_selected_bg
                     } else if resp.hovered() {
-                        IdmTheme::ROW_HOVER_BG
+                        pal.row_hover_bg
                     } else if row_idx % 2 == 1 {
-                        IdmTheme::ROW_ALT_BG
+                        pal.row_alt_bg
                     } else {
-                        IdmTheme::CANVAS_BG
+                        pal.canvas_bg
                     };
 
                     {
@@ -452,7 +454,7 @@ pub fn show_task_table(
                                 row_rect.min,
                                 Vec2::new(3.0, COMPACT_ROW_HEIGHT),
                             );
-                            painter.rect_filled(indicator, Rounding::ZERO, IdmTheme::ROW_SELECTED_BAR);
+                            painter.rect_filled(indicator, Rounding::ZERO, pal.row_selected_bar);
                         }
                         let row_bottom = snap_px(row_rect.bottom() - 0.5, ppp);
                         painter.line_segment(
@@ -460,7 +462,7 @@ pub fn show_task_table(
                                 Pos2::new(row_rect.left(), row_bottom),
                                 Pos2::new(row_rect.right(), row_bottom),
                             ],
-                            Stroke::new(1.0, HAIRLINE_BORDER),
+                            Stroke::new(1.0, pal.hairline_border),
                         );
 
                         let prop_font = FontId::new(12.5, FontFamily::Proportional);
@@ -483,7 +485,7 @@ pub fn show_task_table(
                             col_rects[0],
                             &task.output.file_name_hint,
                             prop_font.clone(),
-                            IdmTheme::TEXT_PRIMARY,
+                            pal.text_primary,
                         );
 
                         // Col 1: 大小（等宽右对齐）
@@ -502,11 +504,11 @@ pub fn show_task_table(
                             col_rects[1],
                             &size_text,
                             mono_font.clone(),
-                            IdmTheme::TEXT_PRIMARY,
+                            pal.text_primary,
                         );
 
                         // Col 2: 进度条 / 状态徽标
-                        let (badge_text, badge_color) = state_badge(task.state);
+                        let (badge_text, badge_color) = state_badge_for(task.state, dark_mode);
                         if matches!(
                             task.state,
                             TaskState::Running | TaskState::Paused | TaskState::Finishing
@@ -525,7 +527,7 @@ pub fn show_task_table(
                                     bar_outer.height().max(10.0),
                                 ),
                             );
-                            painter.rect_filled(bar_rect, Rounding::same(2.0), IdmTheme::PROGRESS_TRACK);
+                            painter.rect_filled(bar_rect, Rounding::same(2.0), pal.progress_track);
                             if ratio > 0.0 {
                                 let fill_rect = Rect::from_min_size(
                                     bar_rect.min,
@@ -575,9 +577,9 @@ pub fn show_task_table(
                             &speed_str,
                             mono_font.clone(),
                             if active_speed && task.speed_bps > 0 {
-                                IdmTheme::ACCENT_BLUE
+                                pal.accent_blue
                             } else {
-                                IdmTheme::TEXT_SECONDARY
+                                pal.text_secondary
                             },
                         );
 
@@ -593,7 +595,7 @@ pub fn show_task_table(
                             col_rects[4],
                             &eta_str,
                             mono_font,
-                            IdmTheme::TEXT_SECONDARY,
+                            pal.text_secondary,
                         );
 
                         // Col 5: 脱敏来源地址
@@ -603,7 +605,7 @@ pub fn show_task_table(
                             col_rects[5],
                             &task.source_display,
                             FontId::new(11.5, FontFamily::Proportional),
-                            IdmTheme::TEXT_SECONDARY,
+                            pal.text_secondary,
                         );
                     }
 
@@ -702,29 +704,29 @@ pub fn show_task_table(
     action
 }
 
-const HAIRLINE_BORDER: egui::Color32 = egui::Color32::from_rgb(236, 240, 245);
-
 /// UI-04 自绘实时下载进度条与最近速度 Sparkline 曲线画布。
 pub fn paint_task_progress_canvas(
     ui: &mut egui::Ui,
     task: &TaskRecord,
     speed_samples: Option<&VecDeque<u64>>,
 ) {
+    let dark_mode = ui.visuals().dark_mode;
+    let pal = palette_for_ui(ui);
     let ppp = ui.ctx().pixels_per_point();
     let ratio = match task.total_bytes {
         Some(tot) if tot > 0 => (task.bytes_received as f32 / tot as f32).clamp(0.0, 1.0),
         _ => 0.0,
     };
-    let (badge, color) = state_badge(task.state);
+    let (badge, color) = state_badge_for(task.state, dark_mode);
 
     let (canvas_rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 94.0), Sense::hover());
     let painter = ui.painter_at(canvas_rect);
-    painter.rect_filled(canvas_rect, Rounding::same(4.0), IdmTheme::PANEL_BG);
+    painter.rect_filled(canvas_rect, Rounding::same(4.0), pal.panel_bg);
     painter.rect_stroke(
         canvas_rect,
         Rounding::same(4.0),
-        Stroke::new(1.0, IdmTheme::BORDER),
+        Stroke::new(1.0, pal.border),
     );
 
     // 顶部文字指标行
@@ -743,7 +745,7 @@ pub fn paint_task_progress_canvas(
         Align2::LEFT_TOP,
         stats,
         FontId::new(12.0, FontFamily::Monospace),
-        IdmTheme::TEXT_PRIMARY,
+        pal.text_primary,
     );
 
     // 进度条
@@ -754,7 +756,7 @@ pub fn paint_task_progress_canvas(
         ),
         Vec2::new((canvas_rect.width() - 72.0).max(80.0), 12.0),
     );
-    painter.rect_filled(bar_rect, Rounding::same(3.0), IdmTheme::PROGRESS_TRACK);
+    painter.rect_filled(bar_rect, Rounding::same(3.0), pal.progress_track);
     if ratio > 0.0 {
         let fill_rect = Rect::from_min_size(
             bar_rect.min,
@@ -775,11 +777,11 @@ pub fn paint_task_progress_canvas(
         Pos2::new(canvas_rect.left() + 10.0, canvas_rect.top() + 48.0),
         Pos2::new(canvas_rect.right() - 10.0, canvas_rect.bottom() - 8.0),
     );
-    painter.rect_filled(spark_rect, Rounding::same(2.0), IdmTheme::CANVAS_BG);
+    painter.rect_filled(spark_rect, Rounding::same(2.0), pal.canvas_bg);
     painter.rect_stroke(
         spark_rect,
         Rounding::same(2.0),
-        Stroke::new(1.0, HAIRLINE_BORDER),
+        Stroke::new(1.0, pal.hairline_border),
     );
 
     if let Some(samples) = speed_samples
@@ -800,7 +802,7 @@ pub fn paint_task_progress_canvas(
             })
             .collect();
         for win in pts.windows(2) {
-            painter.line_segment([win[0], win[1]], Stroke::new(1.5, IdmTheme::ACCENT_BLUE));
+            painter.line_segment([win[0], win[1]], Stroke::new(1.5, pal.accent_blue));
         }
         return;
     }
@@ -810,6 +812,6 @@ pub fn paint_task_progress_canvas(
         Align2::CENTER_CENTER,
         "实时吞吐曲线（下载进行中自动绘制）",
         FontId::new(11.0, FontFamily::Proportional),
-        IdmTheme::TEXT_MUTED,
+        pal.text_muted,
     );
 }

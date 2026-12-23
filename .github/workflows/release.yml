@@ -252,6 +252,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rushdrop-win64-portable
+          retention-days: 7
           path: |
             dist/rushdrop-win64-portable.zip
             dist/rushdrop-win64-bt-portable.zip
@@ -552,6 +553,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rushdrop-linux-x86_64-portable
+          retention-days: 7
           path: |
             dist/rushdrop-linux-x86_64-portable.tar.gz
             dist/rushdrop-linux-x86_64-bt-portable.tar.gz
@@ -776,6 +778,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rushdrop-macos-arm64-portable
+          retention-days: 7
           path: |
             dist/rushdrop-macos-arm64-portable.tar.gz
             dist/rushdrop-macos-arm64-bt-portable.tar.gz

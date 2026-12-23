@@ -241,6 +241,31 @@ fn test_checkpoint_durable_roundtrip() {
 }
 
 #[test]
+fn test_out_of_order_checkpoint_cannot_roll_back_generation() {
+    let dir = temp_dir("ckpt-monotonic");
+    let state = dir.join("task.state.json");
+    let part = dir.join("task.part");
+    fs::write(&part, b"0123456789").unwrap();
+    let mut newer = ckpt(
+        part.to_str().unwrap(),
+        dir.join("task.bin").to_str().unwrap(),
+        Some(100),
+        None,
+        vec![ByteInterval { start: 0, end: 80 }],
+    );
+    newer.checkpoint_generation = 7;
+    assert!(newer.save_durable_if_newer(&state).unwrap());
+    let mut older = newer.clone();
+    older.checkpoint_generation = 6;
+    older.synced_intervals = vec![ByteInterval { start: 0, end: 40 }];
+    assert!(!older.save_durable_if_newer(&state).unwrap());
+    let loaded = TransferCheckpoint::load_checked(&state).unwrap();
+    assert_eq!(loaded.checkpoint_generation, 7);
+    assert_eq!(loaded.synced_intervals[0].end, 80);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_higher_schema_checkpoint_refused() {
     let dir = temp_dir("ckpt-schema");
     let state = dir.join("task.state.json");

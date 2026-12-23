@@ -45,7 +45,7 @@ impl TransferCheckpoint {
                 retryable: false,
                 retry_after_ms: None,
             })?;
-            pf.sync_all().map_err(|e| ErrorDetail {
+            pf.sync_data().map_err(|e| ErrorDetail {
                 code: ErrorCode::InternalError,
                 message: format!("Failed to fsync part file: {}", e),
                 retryable: false,
@@ -55,7 +55,7 @@ impl TransferCheckpoint {
 
         // 2. Write and sync temporary state file in the same directory
         let tmp_path = state_file_path.with_extension("state.tmp");
-        let serialized = serde_json::to_vec_pretty(self).map_err(|e| ErrorDetail {
+        let serialized = serde_json::to_vec(self).map_err(|e| ErrorDetail {
             code: ErrorCode::InternalError,
             message: format!("Checkpoint serialization error: {}", e),
             retryable: false,
@@ -74,7 +74,7 @@ impl TransferCheckpoint {
                 retryable: false,
                 retry_after_ms: None,
             })?;
-            tf.sync_all().map_err(|e| ErrorDetail {
+            tf.sync_data().map_err(|e| ErrorDetail {
                 code: ErrorCode::InternalError,
                 message: format!("Failed to fsync temp checkpoint file: {}", e),
                 retryable: false,
@@ -97,6 +97,21 @@ impl TransferCheckpoint {
             }
         }
         Ok(())
+    }
+
+    /// Persists only when newer than the on-disk checkpoint generation, so out-of-order
+    /// completion of concurrent worker checkpoints cannot roll recovered state backwards.
+    pub fn save_durable_if_newer(&self, state_file_path: &Path) -> Result<bool, ErrorDetail> {
+        static CHECKPOINT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CHECKPOINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(bytes) = fs::read(state_file_path)
+            && let Ok(existing) = serde_json::from_slice::<Self>(&bytes)
+            && existing.checkpoint_generation >= self.checkpoint_generation
+        {
+            return Ok(false);
+        }
+        self.save_durable(state_file_path)?;
+        Ok(true)
     }
 
     pub fn load_checked(state_file_path: &Path) -> Result<Self, ErrorDetail> {

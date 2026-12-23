@@ -1098,7 +1098,7 @@ where
     }
 }
 
-fn save_runtime_checkpoint(rt: &PlannerRuntime) -> Result<(), ErrorDetail> {
+fn build_runtime_checkpoint(rt: &PlannerRuntime) -> TransferCheckpoint {
     let intervals: Vec<ByteInterval> = rt
         .planner
         .segments
@@ -1109,7 +1109,7 @@ fn save_runtime_checkpoint(rt: &PlannerRuntime) -> Result<(), ErrorDetail> {
             end: s.committed_offset,
         })
         .collect();
-    let ckpt = TransferCheckpoint {
+    TransferCheckpoint {
         schema_version: mdm_ipc::CURRENT_SCHEMA_VERSION,
         task_id: rt.task_id.clone(),
         checkpoint_generation: rt.generation,
@@ -1119,8 +1119,7 @@ fn save_runtime_checkpoint(rt: &PlannerRuntime) -> Result<(), ErrorDetail> {
         final_path: rt.final_path_hint.to_string_lossy().to_string(),
         synced_intervals: intervals,
         expected_sha256: rt.expected_sha256.clone(),
-    };
-    ckpt.save_durable(&rt.state_path)
+    }
 }
 
 pub(crate) async fn acquire_rate_budget(
@@ -1442,7 +1441,7 @@ where
 
             if !downgraded_single_stream {
                 let mut emit_progress = None;
-                let mut need_checkpoint = false;
+                let mut pending_checkpoint = None;
                 {
                     let mut rt = runtime.lock().unwrap();
                     match rt.planner.commit_progress_by_worker(
@@ -1494,12 +1493,11 @@ where
                     {
                         rt.generation += 1;
                         rt.last_checkpoint_bytes = committed;
-                        need_checkpoint = true;
+                        pending_checkpoint = Some((build_runtime_checkpoint(&rt), rt.state_path.clone()));
                     }
                 }
-                if need_checkpoint {
-                    let rt = runtime.lock().unwrap();
-                    let _ = save_runtime_checkpoint(&rt);
+                if let Some((ckpt, state_path)) = pending_checkpoint {
+                    let _ = ckpt.save_durable_if_newer(&state_path);
                 }
                 if let Some(p) = emit_progress {
                     on_progress(p);

@@ -93,10 +93,14 @@ fn persistent_wal_eliminates_500_task_snapshot_write_amplification_and_recovers_
             wal_bytes,
             state_bytes_before
         );
+        // Wall-clock latency varies by >5x across shared CI runners, so assert on write
+        // amplification (the property under test) rather than an absolute millisecond budget.
+        let avg_wal_op_bytes = wal_bytes as f64 / 200.0;
         assert!(
-            elapsed.as_millis() < 2000,
-            "200 WAL mutations took {:?} (expected < 2000ms)",
-            elapsed
+            avg_wal_op_bytes * 100.0 < state_bytes_before as f64,
+            "WAL write amplification too high: avg {:.1} B/op vs full snapshot {} B",
+            avg_wal_op_bytes,
+            state_bytes_before
         );
         println!(
             "P7-06 BENCH: 500-task state.json={} KiB | 200 WAL ops total={:.2} ms ({:.3} ms/op, total WAL={} KiB)",

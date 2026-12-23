@@ -1153,15 +1153,18 @@ async fn write_chunk_rate_limited(
     cancel_flag: &AtomicBool,
 ) -> Result<(), ErrorDetail> {
     let mut pos = 0usize;
+    let mut cursor_offset: Option<u64> = None;
     while pos < bytes.len() {
         let granted = acquire_rate_budget(limiter, bytes.len() - pos, cancel_flag).await?;
         let slice = &bytes[pos..pos + granted];
-        file.seek(SeekFrom::Start(*write_offset)).map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to seek part file: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
+        if cursor_offset != Some(*write_offset) {
+            file.seek(SeekFrom::Start(*write_offset)).map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to seek part file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        }
         file.write_all(slice).map_err(|e| ErrorDetail {
             code: ErrorCode::DiskFull,
             message: format!("Failed to write part file: {}", e),
@@ -1169,6 +1172,7 @@ async fn write_chunk_rate_limited(
             retry_after_ms: None,
         })?;
         *write_offset += granted as u64;
+        cursor_offset = Some(*write_offset);
         pos += granted;
     }
     Ok(())
@@ -1403,7 +1407,9 @@ where
             };
             received_this_resp += chunk.len() as u64;
 
-            if !downgraded_single_stream {
+            let slice_len = if downgraded_single_stream {
+                chunk.len()
+            } else {
                 let rt = runtime.lock().unwrap();
                 if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
                     split_aborted = true;
@@ -1417,11 +1423,6 @@ where
                         target_end = latest_end;
                     }
                 }
-            }
-
-            let slice_len = if downgraded_single_stream {
-                chunk.len()
-            } else {
                 let rem = target_end.saturating_sub(write_offset);
                 if rem == 0 {
                     split_aborted = true;
@@ -1429,14 +1430,6 @@ where
                 }
                 (chunk.len() as u64).min(rem) as usize
             };
-
-            if !downgraded_single_stream {
-                let rt = runtime.lock().unwrap();
-                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
-                    split_aborted = true;
-                    break;
-                }
-            }
 
             write_chunk_rate_limited(
                 &mut part_file,

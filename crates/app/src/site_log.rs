@@ -30,22 +30,7 @@ impl Default for SiteLogConfig {
     }
 }
 
-/// Resolves the default log root directory:
-/// `RUSHDROP_LOG_DIR` / `RUSTCATCH_LOG_DIR` (if non-empty) -> `<exe_dir>/logs` -> `./logs`.
-pub fn default_log_directory() -> PathBuf {
-    for key in ["RUSHDROP_LOG_DIR", "RUSTCATCH_LOG_DIR"] {
-        if let Ok(env_dir) = std::env::var(key) {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|parent| parent.join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"))
-}
+pub use mdm_ipc::client::default_log_directory;
 
 pub struct LogRedactor;
 

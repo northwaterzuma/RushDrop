@@ -244,22 +244,7 @@ pub trait StateRepository {
     fn append_wal_event(&self, event: &WalEntry) -> Result<(), ErrorDetail>;
 }
 
-/// Resolves the default data root directory:
-/// `RUSHDROP_DATA_DIR` / `RUSTCATCH_DATA_DIR` (if non-empty) -> `<exe_dir>/data` -> `./data`.
-pub fn default_data_directory() -> PathBuf {
-    for key in ["RUSHDROP_DATA_DIR", "RUSTCATCH_DATA_DIR"] {
-        if let Ok(env_dir) = std::env::var(key) {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|parent| parent.join("data")))
-        .unwrap_or_else(|| PathBuf::from("data"))
-}
+pub use mdm_ipc::client::default_data_directory;
 
 pub const WAL_COMPACT_THRESHOLD: usize = 512;
 

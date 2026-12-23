@@ -1,8 +1,23 @@
 //! MCP stdio tool dispatcher enforcing capability scopes (`read`, `add`, `control`, `inspect_network`, `manage_queue`, `manage_limits`).
-//! Never exposes file deletion or arbitrary command execution by default, and redacts all credentials/signed URLs.
+//! Never exposes file deletion or arbitrary command execution, and forwards live tool calls over a persistent
+//! keep-alive `ControlIpcSession` to the authoritative RushDrop core daemon.
 
-use mdm_app::TaskCoordinator;
 use mdm_ipc::*;
+use std::path::{Path, PathBuf};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub enum McpBackend {
+    LiveDaemon {
+        session: ControlIpcSession,
+        data_dir: PathBuf,
+        log_dir: PathBuf,
+        allow_autostart: bool,
+    },
+    InMemory {
+        coordinator: TaskCoordinator,
+    },
+}
 
 pub struct McpServer {
     pub caller: CallerScope,
@@ -29,6 +44,166 @@ impl McpServer {
         }
     }
 
+    pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "name": "downloads_list",
+                "description": "List download tasks from RushDrop with optional category/state/queue/search filters.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string" },
+                        "state": { "type": "string" },
+                        "queue": { "type": "string" },
+                        "search": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_get",
+                "description": "Get detailed snapshot and artifact paths for a download task.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": {
+                        "task_id": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "diagnostics_get",
+                "description": "Get task snapshot and redacted site-dialogue JSONL log events for AI troubleshooting.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "lines": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_add",
+                "description": "Enqueue and start an HTTP/HTTPS/FTP/FTPS, media page, magnet, or Hugging Face download task.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "file_name_hint": { "type": "string" },
+                        "out_dir": { "type": "string" },
+                        "category": { "type": "string" },
+                        "queue": { "type": "string" },
+                        "connections": { "type": "integer", "minimum": 1, "maximum": 64 },
+                        "max_height": { "type": "integer" },
+                        "format_id": { "type": "string" },
+                        "audio_only": { "type": "boolean" },
+                        "referer": { "type": "string" },
+                        "idempotency_key": { "type": "string" },
+                        "source_kind": { "type": "string" },
+                        "repo_type": { "type": "string", "enum": ["model", "dataset", "space"] },
+                        "revision": { "type": "string" },
+                        "endpoint": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_pause",
+                "description": "Pause one download task or all active tasks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "all": { "type": "boolean" },
+                        "expected_revision": { "type": ["string", "integer"] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_resume",
+                "description": "Resume one paused/queued download task or all eligible tasks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "all": { "type": "boolean" },
+                        "expected_revision": { "type": ["string", "integer"] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_cancel",
+                "description": "Cancel a download task without deleting completed user files.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "expected_revision": { "type": ["string", "integer"] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "downloads_retry",
+                "description": "Retry a failed or paused download task.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "expected_revision": { "type": ["string", "integer"] }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "media_inspect",
+                "description": "Inspect media URL routing or probe available stream resolutions/formats.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "probe_formats": { "type": "boolean" },
+                        "referer": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "queues_list",
+                "description": "Inspect RushDrop queue execution status and total task count.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            serde_json::json!({
+                "name": "queues_update",
+                "description": "Start or stop RushDrop queue execution.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["start", "stop"] },
+                        "running": { "type": "boolean" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "limits_get",
+                "description": "Get global bandwidth rate limit (bytes/sec, 0 = unlimited).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            serde_json::json!({
+                "name": "limits_set",
+                "description": "Set global bandwidth rate limit in bytes/sec (0 = unlimited).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["global_rate_limit_bps"],
+                    "properties": {
+                        "global_rate_limit_bps": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            }),
+        ]
+    }
+
     pub fn invoke_tool(
         &self,
         coordinator: &mut TaskCoordinator,
@@ -40,7 +215,12 @@ impl McpServer {
             "downloads_list" => {
                 self.require_scope(CapabilityScope::Read)?;
                 let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-                let items: Vec<TaskSnapshot> = coordinator.tasks.values().take(limit).map(|t| t.to_snapshot()).collect();
+                let items: Vec<TaskSnapshot> = coordinator
+                    .tasks
+                    .values()
+                    .take(limit)
+                    .map(|t| t.to_snapshot())
+                    .collect();
                 Ok(serde_json::json!({ "items": items, "next_cursor": null }))
             }
             "downloads_get" | "diagnostics_get" => {
@@ -113,7 +293,16 @@ impl McpServer {
                     queue_id: None,
                     collision: CollisionPolicy::Rename,
                 };
-                let resp = coordinator.add_task(&self.caller, "mcp-add", idem, &source, output, None, "system-default".to_string(), None);
+                let resp = coordinator.add_task(
+                    &self.caller,
+                    "mcp-add",
+                    idem,
+                    &source,
+                    output,
+                    None,
+                    "system-default".to_string(),
+                    None,
+                );
                 if let Some(err) = resp.error {
                     Err(err)
                 } else {
@@ -123,19 +312,23 @@ impl McpServer {
             "downloads_pause" | "downloads_resume" | "downloads_cancel" | "downloads_retry" => {
                 self.require_scope(CapabilityScope::Control)?;
                 let task_id = args["task_id"].as_str().unwrap_or("");
-                let rev: DecimalU64 = serde_json::from_value(args["expected_revision"].clone()).map_err(|e| ErrorDetail {
-                    code: ErrorCode::InvalidRequest,
-                    message: e.to_string(),
-                    retryable: false,
-                    retry_after_ms: None,
-                })?;
+                let rev: DecimalU64 =
+                    serde_json::from_value(args["expected_revision"].clone()).map_err(|e| {
+                        ErrorDetail {
+                            code: ErrorCode::InvalidRequest,
+                            message: e.to_string(),
+                            retryable: false,
+                            retry_after_ms: None,
+                        }
+                    })?;
                 let op = match tool_name {
                     "downloads_pause" => ControlOp::Pause,
                     "downloads_resume" => ControlOp::Resume,
                     "downloads_cancel" => ControlOp::Cancel,
                     _ => ControlOp::Retry,
                 };
-                let resp = coordinator.control_task(&self.caller, "mcp-ctrl", task_id, rev.0, op, now_epoch_ms);
+                let resp =
+                    coordinator.control_task(&self.caller, "mcp-ctrl", task_id, rev.0, op, now_epoch_ms);
                 if let Some(err) = resp.error {
                     Err(err)
                 } else {
@@ -168,11 +361,388 @@ impl McpServer {
             }
             _ => Err(ErrorDetail {
                 code: ErrorCode::PermissionDenied,
-                message: format!("Disallowed or unknown MCP tool '{}': file deletion and arbitrary commands are forbidden", tool_name),
+                message: format!(
+                    "Disallowed or unknown MCP tool '{}': file deletion and arbitrary commands are forbidden",
+                    tool_name
+                ),
                 retryable: false,
                 retry_after_ms: None,
             }),
         }
+    }
+
+    pub fn invoke_tool_live(
+        &self,
+        session: &mut ControlIpcSession,
+        data_dir: &Path,
+        log_dir: &Path,
+        allow_autostart: bool,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorDetail> {
+        let mut call_ipc = |cmd: &str, ipc_args: serde_json::Value, timeout_ms: u64| -> Result<serde_json::Value, ErrorDetail> {
+            let resp = session
+                .send_with_autostart(data_dir, log_dir, cmd, ipc_args, timeout_ms, allow_autostart)
+                .map_err(|e| match e {
+                    IpcClientError::ServiceUnreachable(msg) => ErrorDetail {
+                        code: ErrorCode::NetworkError,
+                        message: format!("RushDrop daemon unreachable: {}", msg),
+                        retryable: true,
+                        retry_after_ms: Some(1000),
+                    },
+                    IpcClientError::ProtocolError(msg) => ErrorDetail {
+                        code: ErrorCode::InvalidRequest,
+                        message: msg,
+                        retryable: false,
+                        retry_after_ms: None,
+                    },
+                })?;
+            if resp.ok {
+                Ok(resp.data.unwrap_or_else(|| serde_json::json!({ "ok": true })))
+            } else {
+                Err(resp.error.unwrap_or(ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: "Core daemon rejected IPC call".to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                }))
+            }
+        };
+
+        match tool_name {
+            "downloads_list" => {
+                self.require_scope(CapabilityScope::Read)?;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200);
+                call_ipc(
+                    "task.list",
+                    serde_json::json!({
+                        "category": args.get("category"),
+                        "state": args.get("state"),
+                        "queue": args.get("queue"),
+                        "search": args.get("search"),
+                        "limit": limit,
+                    }),
+                    5_000,
+                )
+            }
+            "downloads_get" => {
+                self.require_scope(CapabilityScope::Read)?;
+                let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                call_ipc("task.show", serde_json::json!({ "task_id": task_id }), 5_000)
+            }
+            "diagnostics_get" => {
+                self.require_scope(CapabilityScope::Read)?;
+                let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200);
+                let task_val = call_ipc("task.show", serde_json::json!({ "task_id": task_id }), 5_000)?;
+                let logs_val = call_ipc(
+                    "logs.tail",
+                    serde_json::json!({ "task_id": task_id, "lines": lines }),
+                    5_000,
+                )
+                .unwrap_or_else(|_| serde_json::json!({ "events": [] }));
+                Ok(serde_json::json!({
+                    "task": task_val,
+                    "dialogue_tail": logs_val,
+                }))
+            }
+            "downloads_add" => {
+                self.require_scope(CapabilityScope::Add)?;
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if url.is_empty() {
+                    return Err(ErrorDetail {
+                        code: ErrorCode::InvalidRequest,
+                        message: "Missing 'url'".to_string(),
+                        retryable: false,
+                        retry_after_ms: None,
+                    });
+                }
+                let is_hf = args.get("source_kind").and_then(|v| v.as_str()) == Some("huggingface")
+                    || url.starts_with("hf://")
+                    || url.starts_with("https://huggingface.co/")
+                    || url.starts_with("https://hf-mirror.com/");
+                if is_hf {
+                    call_ipc(
+                        "hf.add",
+                        serde_json::json!({
+                            "repo_or_url": url,
+                            "repo_type": args.get("repo_type"),
+                            "rev": args.get("revision").and_then(|v| v.as_str()).unwrap_or("main"),
+                            "endpoint": args.get("endpoint"),
+                            "include": args.get("include").cloned().unwrap_or_else(|| serde_json::json!([])),
+                            "exclude": args.get("exclude").cloned().unwrap_or_else(|| serde_json::json!([])),
+                            "out_dir": args.get("out_dir"),
+                            "connections": args.get("connections"),
+                            "start_now": args.get("start_now").and_then(|v| v.as_bool()).unwrap_or(true),
+                        }),
+                        15_000,
+                    )
+                } else {
+                    call_ipc(
+                        "task.add",
+                        serde_json::json!({
+                            "url": url,
+                            "filename": args.get("file_name_hint").or_else(|| args.get("filename")),
+                            "out_dir": args.get("out_dir"),
+                            "category": args.get("category"),
+                            "queue": args.get("queue"),
+                            "connections": args.get("connections"),
+                            "max_height": args.get("max_height"),
+                            "format_id": args.get("format_id"),
+                            "audio_only": args.get("audio_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "referer": args.get("referer"),
+                            "idempotency_key": args.get("idempotency_key"),
+                            "start_now": args.get("start_now").and_then(|v| v.as_bool()).unwrap_or(true),
+                        }),
+                        10_000,
+                    )
+                }
+            }
+            "downloads_pause" | "downloads_resume" | "downloads_cancel" | "downloads_retry" => {
+                self.require_scope(CapabilityScope::Control)?;
+                let task_id = args.get("task_id").and_then(|v| v.as_str());
+                let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(exp_val) = args.get("expected_revision")
+                    && !exp_val.is_null()
+                    && let Some(tid) = task_id
+                {
+                    let expected_rev = exp_val
+                        .as_u64()
+                        .or_else(|| exp_val.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        .ok_or_else(|| ErrorDetail {
+                            code: ErrorCode::InvalidRequest,
+                            message: "Invalid expected_revision".to_string(),
+                            retryable: false,
+                            retry_after_ms: None,
+                        })?;
+                    let current = call_ipc("task.show", serde_json::json!({ "task_id": tid }), 5_000)?;
+                    let actual_rev = current
+                        .get("snapshot")
+                        .and_then(|s| s.get("revision"))
+                        .and_then(|r| r.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| r.as_u64()));
+                    if let Some(act) = actual_rev
+                        && act != expected_rev
+                    {
+                        return Err(ErrorDetail {
+                            code: ErrorCode::RevisionConflict,
+                            message: format!("Expected revision {}, actual {}", expected_rev, act),
+                            retryable: false,
+                            retry_after_ms: None,
+                        });
+                    }
+                }
+                let ipc_cmd = match tool_name {
+                    "downloads_pause" => "task.pause",
+                    "downloads_resume" => "task.resume",
+                    "downloads_cancel" => "task.cancel",
+                    _ => "task.retry",
+                };
+                call_ipc(
+                    ipc_cmd,
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "all": all,
+                    }),
+                    5_000,
+                )
+            }
+            "media_inspect" => {
+                self.require_scope(CapabilityScope::InspectNetwork)?;
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if args.get("probe_formats").and_then(|v| v.as_bool()) == Some(true) {
+                    call_ipc(
+                        "media.formats",
+                        serde_json::json!({
+                            "url": url,
+                            "referer": args.get("referer"),
+                        }),
+                        28_000,
+                    )
+                } else {
+                    call_ipc("media.inspect", serde_json::json!({ "url": url }), 5_000)
+                }
+            }
+            "media_select" => {
+                self.require_scope(CapabilityScope::Control)?;
+                if let Some(url) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    call_ipc(
+                        "task.add",
+                        serde_json::json!({
+                            "url": url,
+                            "format_id": args.get("format_id"),
+                            "max_height": args.get("max_height"),
+                            "audio_only": args.get("audio_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "referer": args.get("referer"),
+                            "start_now": true,
+                        }),
+                        10_000,
+                    )
+                } else {
+                    Ok(serde_json::json!({ "status": "queued" }))
+                }
+            }
+            "queues_list" => {
+                self.require_scope(CapabilityScope::Read)?;
+                call_ipc("queue.list", serde_json::json!({}), 5_000)
+            }
+            "queues_update" => {
+                self.require_scope(CapabilityScope::ManageQueue)?;
+                let stop = args.get("action").and_then(|v| v.as_str()) == Some("stop")
+                    || args.get("running").and_then(|v| v.as_bool()) == Some(false);
+                let cmd = if stop { "queue.stop" } else { "queue.start" };
+                call_ipc(cmd, serde_json::json!({}), 5_000)
+            }
+            "limits_get" => {
+                self.require_scope(CapabilityScope::Read)?;
+                call_ipc("limit.get", serde_json::json!({}), 5_000)
+            }
+            "limits_set" => {
+                self.require_scope(CapabilityScope::ManageLimits)?;
+                let bps = args
+                    .get("global_rate_limit_bps")
+                    .or_else(|| args.get("global_bps"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                call_ipc("limit.set", serde_json::json!({ "global_bps": bps }), 5_000)
+            }
+            _ => Err(ErrorDetail {
+                code: ErrorCode::PermissionDenied,
+                message: format!(
+                    "Disallowed or unknown MCP tool '{}': file deletion and arbitrary commands are forbidden",
+                    tool_name
+                ),
+                retryable: false,
+                retry_after_ms: None,
+            }),
+        }
+    }
+
+    /// Dispatches either a standard MCP JSON-RPC 2.0 request/notification OR a legacy `{"tool","arguments"}` line.
+    /// Returns `None` for JSON-RPC notifications (which must not emit a response frame).
+    pub fn handle_message(
+        &self,
+        req: &serde_json::Value,
+        backend: &mut McpBackend,
+        now_epoch_ms: u64,
+    ) -> Option<serde_json::Value> {
+        if req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0") {
+            let id = req.get("id").cloned();
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let params = req.get("params").unwrap_or(&serde_json::Value::Null);
+
+            // JSON-RPC notifications carry no `id` and expect no reply.
+            let id_val = id?;
+
+            let resp = match method {
+                "initialize" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "rushdrop-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                }),
+                "ping" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {}
+                }),
+                "tools/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "tools": self.tool_definitions()
+                    }
+                }),
+                "tools/call" => {
+                    let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let tool_args = params
+                        .get("arguments")
+                        .unwrap_or(&serde_json::Value::Null);
+                    let outcome = match backend {
+                        McpBackend::LiveDaemon {
+                            session,
+                            data_dir,
+                            log_dir,
+                            allow_autostart,
+                        } => self.invoke_tool_live(
+                            session,
+                            data_dir,
+                            log_dir,
+                            *allow_autostart,
+                            tool_name,
+                            tool_args,
+                        ),
+                        McpBackend::InMemory { coordinator } => {
+                            self.invoke_tool(coordinator, tool_name, tool_args, now_epoch_ms)
+                        }
+                    };
+                    match outcome {
+                        Ok(val) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": serde_json::to_string(&val).unwrap_or_default()
+                                    }
+                                ],
+                                "structuredContent": val,
+                                "isError": false
+                            }
+                        }),
+                        Err(err) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": serde_json::to_string(&err).unwrap_or_default()
+                                    }
+                                ],
+                                "isError": true
+                            }
+                        }),
+                    }
+                }
+                _ => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method not found: {}", method)
+                    }
+                }),
+            };
+            return Some(resp);
+        }
+
+        // Legacy one-line `{"tool": "...", "arguments": {...}}` framing
+        let tool = req.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let args = req.get("arguments").unwrap_or(&serde_json::Value::Null);
+        let outcome = match backend {
+            McpBackend::LiveDaemon {
+                session,
+                data_dir,
+                log_dir,
+                allow_autostart,
+            } => self.invoke_tool_live(session, data_dir, log_dir, *allow_autostart, tool, args),
+            McpBackend::InMemory { coordinator } => {
+                self.invoke_tool(coordinator, tool, args, now_epoch_ms)
+            }
+        };
+        Some(match outcome {
+            Ok(val) => serde_json::json!({ "status": "ok", "result": val }),
+            Err(err) => serde_json::json!({ "status": "error", "error": err }),
+        })
     }
 
     fn require_scope(&self, scope: CapabilityScope) -> Result<(), ErrorDetail> {

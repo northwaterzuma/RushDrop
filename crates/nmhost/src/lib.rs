@@ -1,11 +1,11 @@
 //! Native Messaging Host (`com.rushdrop.bridge`) framing and 4-stage `hello` authentication.
 
-use mdm_app::{CaptureRegistry, ContextRecord, ControlIpcClient, TaskCoordinator};
 use mdm_ipc::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const MIN_EXTENSION_VERSION: &str = "1.4.0";
 
@@ -25,7 +25,7 @@ pub fn load_allowed_origins_from_manifest(manifest_path: &Path) -> Vec<String> {
                 let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if let Some(canon) = mdm_app::autostart::canonical_extension_origin(s)
+                if let Some(canon) = mdm_ipc::autostart::canonical_extension_origin(s)
                     && !out.iter().any(|x| x == &canon)
                 {
                     out.push(canon);
@@ -45,7 +45,7 @@ pub fn resolve_caller_origin_from_args(args: &[String]) -> Option<String> {
         if trimmed.starts_with("--") || trimmed.to_ascii_lowercase().ends_with(".json") {
             continue;
         }
-        if let Some(canon) = mdm_app::autostart::canonical_extension_origin(trimmed) {
+        if let Some(canon) = mdm_ipc::autostart::canonical_extension_origin(trimmed) {
             return Some(canon);
         }
     }
@@ -63,6 +63,7 @@ pub struct NativeHostSession {
     pub capture_registry: CaptureRegistry,
     pub core_data_dir: Option<PathBuf>,
     pub core_log_dir: Option<PathBuf>,
+    ipc_session: Mutex<ControlIpcSession>,
 }
 
 impl NativeHostSession {
@@ -78,6 +79,7 @@ impl NativeHostSession {
             capture_registry: CaptureRegistry::new(),
             core_data_dir: None,
             core_log_dir: None,
+            ipc_session: Mutex::new(ControlIpcSession::new()),
         }
     }
 
@@ -151,7 +153,11 @@ impl NativeHostSession {
         let Some(ref data_dir) = self.core_data_dir else {
             return Err("Core IPC forwarding is not configured".to_string());
         };
-        let resp = match ControlIpcClient::send_request(data_dir, cmd, args.clone(), timeout_ms) {
+        let mut session = self
+            .ipc_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resp = match session.send_request(data_dir, cmd, args.clone(), timeout_ms) {
             Ok(r) => r,
             Err(err) => {
                 if Self::should_autostart_core()
@@ -161,7 +167,8 @@ impl NativeHostSession {
                         gui_mode_on_autostart,
                     )
                 {
-                    ControlIpcClient::send_request(data_dir, cmd, args, timeout_ms)
+                    session
+                        .send_request(data_dir, cmd, args, timeout_ms)
                         .map_err(|e| format!("{:?}", e))?
                 } else {
                     return Err(format!("{:?}", err));

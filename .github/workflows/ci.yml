@@ -2,7 +2,7 @@ name: RushDrop CI (Build, Test & Contract Verification)
 
 on:
   push:
-    branches: ["main", "master", "rustcatch/**", "p6/**"]
+    branches: ["main", "master", "rustcatch/**", "p6/**", "p7/**"]
   pull_request:
   workflow_dispatch:
 

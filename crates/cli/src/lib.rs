@@ -4,10 +4,12 @@
 //! 4 = Permission/Context Error, 5 = State/Revision Conflict, 10 = Execution Failed.
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use mdm_app::{
-    ControlIpcClient, IpcClientError, IpcResponse, default_data_directory, default_log_directory,
+use mdm_ipc::{
+    ControlIpcClient, ControlIpcSession, ErrorCode, IpcClientError, IpcResponse,
+    default_data_directory, default_log_directory, resolve_sibling_daemon_binary,
+    spawn_detached_daemon,
 };
-use mdm_ipc::ErrorCode;
+pub use mdm_ipc::quote_windows_arg;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -34,7 +36,7 @@ pub fn generate_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extension_ids: &[String],
 ) -> serde_json::Value {
-    mdm_app::autostart::generate_chromium_native_host_manifest(
+    mdm_ipc::autostart::generate_chromium_native_host_manifest(
         host_exe_abs_path,
         allowed_extension_ids,
     )
@@ -45,7 +47,7 @@ pub fn generate_firefox_native_host_manifest(
     host_exe_abs_path: &str,
     allowed_extensions: &[String],
 ) -> serde_json::Value {
-    mdm_app::autostart::generate_firefox_native_host_manifest(host_exe_abs_path, allowed_extensions)
+    mdm_ipc::autostart::generate_firefox_native_host_manifest(host_exe_abs_path, allowed_extensions)
 }
 
 #[derive(Debug, Parser)]
@@ -696,7 +698,7 @@ pub struct RegisterHostArgs {
     #[arg(long)]
     pub exe: Option<String>,
     /// Chrome/Edge extension ID allowed to connect via Native Messaging
-    #[arg(long, default_value = mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID)]
+    #[arg(long, default_value = mdm_ipc::autostart::OFFICIAL_CHROME_EXTENSION_ID)]
     pub extension_id: String,
     /// Additional comma-separated store/custom extension IDs (Chromium 32-char or Firefox user@domain)
     #[arg(long, default_value = "")]
@@ -787,7 +789,7 @@ fn handle_register_host(
     quiet: bool,
     json: bool,
 ) -> (i32, String) {
-    use mdm_app::autostart::{
+    use mdm_ipc::autostart::{
         CHROME_NMH_SUBKEY, CHROMIUM_NMH_SUBKEY, EDGE_NMH_SUBKEY, FIREFOX_NMH_SUBKEY, TargetOs,
         native_host_manifest_paths, set_native_host_registry_at,
     };
@@ -880,7 +882,7 @@ fn handle_register_host(
         return (0, rendered);
     }
 
-    let exe_path = mdm_app::autostart::strip_windows_verbatim_prefix(&PathBuf::from(
+    let exe_path = mdm_ipc::autostart::strip_windows_verbatim_prefix(&PathBuf::from(
         host_args
             .exe
             .clone()
@@ -893,7 +895,7 @@ fn handle_register_host(
         combined_ids.push(host_args.extra_extension_id.trim().to_string());
     }
     let (chromium_ids, firefox_ids) =
-        mdm_app::autostart::partition_extension_ids(&combined_ids.join(","));
+        mdm_ipc::autostart::partition_extension_ids(&combined_ids.join(","));
     let chromium_manifest = generate_native_host_manifest(&exe_path, &chromium_ids);
     let firefox_manifest = generate_firefox_native_host_manifest(&exe_path, &firefox_ids);
     let primary_manifest = if host_args.browser == "firefox" {
@@ -904,7 +906,7 @@ fn handle_register_host(
     let firefox_manifest_path = manifest_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(mdm_app::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
+        .join(mdm_ipc::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
 
     if host_args.manifest_out.is_some() || (host_args.install && target_os == TargetOs::Windows) {
         if let Some(parent) = manifest_path.parent()
@@ -944,10 +946,10 @@ fn handle_register_host(
 
     let payload = if host_args.install {
         if target_os == TargetOs::Windows {
-            let abs_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
+            let abs_manifest = mdm_ipc::autostart::strip_windows_verbatim_prefix(
                 &std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone()),
             );
-            let abs_ff_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
+            let abs_ff_manifest = mdm_ipc::autostart::strip_windows_verbatim_prefix(
                 &std::fs::canonicalize(&firefox_manifest_path)
                     .unwrap_or_else(|_| firefox_manifest_path.clone()),
             );
@@ -1081,31 +1083,6 @@ fn format_ipc_response(resp: IpcResponse) -> (i32, serde_json::Value) {
     }
 }
 
-fn resolve_daemon_binary() -> PathBuf {
-    for key in ["RUSHDROP_DAEMON_BIN", "RUSTCATCH_DAEMON_BIN"] {
-        if let Ok(custom) = std::env::var(key) {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    let bin_name = if cfg!(windows) {
-        "rushdrop.exe"
-    } else {
-        "rushdrop"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from(bin_name)
-}
-
 fn ensure_service_and_send(
     data_dir: &Path,
     log_dir: &Path,
@@ -1140,8 +1117,8 @@ fn ensure_service_and_send(
         }
     }
 
-    let daemon_bin = resolve_daemon_binary();
-    if let Err(err) = spawn_headless_daemon(&daemon_bin, data_dir, log_dir) {
+    let daemon_bin = resolve_sibling_daemon_binary();
+    if let Err(err) = spawn_detached_daemon(&daemon_bin, data_dir, log_dir, false) {
         return (
             3,
             serde_json::json!({
@@ -1162,7 +1139,7 @@ fn ensure_service_and_send(
                 return format_ipc_response(resp);
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
     }
 
     (
@@ -1178,158 +1155,6 @@ fn ensure_service_and_send(
     )
 }
 
-/// Quotes one argument using standard Windows MSVC CommandLineToArgvW escaping rules.
-pub fn quote_windows_arg(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
-    }
-    if !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 4);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            out.push(ch);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-#[cfg(windows)]
-fn spawn_headless_daemon(daemon_bin: &Path, data_dir: &Path, log_dir: &Path) -> std::io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-
-    type Handle = *mut c_void;
-
-    #[repr(C)]
-    struct StartupInfoW {
-        cb: u32,
-        lp_reserved: *mut u16,
-        lp_desktop: *mut u16,
-        lp_title: *mut u16,
-        dw_x: u32,
-        dw_y: u32,
-        dw_x_size: u32,
-        dw_y_size: u32,
-        dw_x_count_chars: u32,
-        dw_y_count_chars: u32,
-        dw_fill_attribute: u32,
-        dw_flags: u32,
-        w_show_window: u16,
-        cb_reserved2: u16,
-        lp_reserved2: *mut u8,
-        h_std_input: Handle,
-        h_std_output: Handle,
-        h_std_error: Handle,
-    }
-
-    #[repr(C)]
-    struct ProcessInformation {
-        h_process: Handle,
-        h_thread: Handle,
-        dw_process_id: u32,
-        dw_thread_id: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateProcessW(
-            lp_application_name: *const u16,
-            lp_command_line: *mut u16,
-            lp_process_attributes: *const c_void,
-            lp_thread_attributes: *const c_void,
-            b_inherit_handles: i32,
-            dw_creation_flags: u32,
-            lp_environment: *const c_void,
-            lp_current_directory: *const u16,
-            lp_startup_info: *const StartupInfoW,
-            lp_process_information: *mut ProcessInformation,
-        ) -> i32;
-        fn CloseHandle(object: Handle) -> i32;
-    }
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-    let app_wide: Vec<u16> = daemon_bin
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let cmdline = format!(
-        "{} --headless --data-dir {} --log-dir {}",
-        quote_windows_arg(&daemon_bin.to_string_lossy()),
-        quote_windows_arg(&data_dir.to_string_lossy()),
-        quote_windows_arg(&log_dir.to_string_lossy()),
-    );
-    let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
-    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-
-    // Explicitly pass bInheritHandles=FALSE so piped CLI callers (AI agents / Python / Node)
-    // do not block waiting on EOF from inherited stdout/stderr handles after the CLI exits.
-    let ok = unsafe {
-        CreateProcessW(
-            app_wide.as_ptr(),
-            cmd_wide.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-            std::ptr::null(),
-            std::ptr::null(),
-            &si,
-            &mut pi,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    unsafe {
-        let _ = CloseHandle(pi.h_thread);
-        let _ = CloseHandle(pi.h_process);
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn spawn_headless_daemon(daemon_bin: &Path, data_dir: &Path, log_dir: &Path) -> std::io::Result<()> {
-    use std::process::Stdio;
-    Command::new(daemon_bin)
-        .arg("--headless")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--log-dir")
-        .arg(log_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
-}
-
 fn wait_for_task(
     data_dir: &Path,
     log_dir: &Path,
@@ -1339,15 +1164,34 @@ fn wait_for_task(
     no_autostart: bool,
 ) -> (i32, serde_json::Value) {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut session = ControlIpcSession::new();
     loop {
-        let (code, val) = ensure_service_and_send(
+        let (code, val) = match session.send_with_autostart(
             data_dir,
             log_dir,
             "task.show",
             serde_json::json!({ "task_id": task_id }),
             timeout_ms,
-            no_autostart,
-        );
+            !no_autostart,
+        ) {
+            Ok(resp) => format_ipc_response(resp),
+            Err(IpcClientError::ProtocolError(msg)) => (
+                2,
+                serde_json::json!({
+                    "ok": false,
+                    "exit_code": 2,
+                    "error": { "code": "InvalidRequest", "message": msg }
+                }),
+            ),
+            Err(IpcClientError::ServiceUnreachable(msg)) => (
+                3,
+                serde_json::json!({
+                    "ok": false,
+                    "exit_code": 3,
+                    "error": { "code": "ServiceUnreachable", "message": msg }
+                }),
+            ),
+        };
         if code != 0 {
             return (code, val);
         }
@@ -1387,17 +1231,17 @@ fn open_or_reveal_artifact(path: &Path, reveal: bool) -> std::io::Result<()> {
         if reveal {
             if path.is_dir() {
                 Command::new("explorer")
-                    .arg(mdm_app::autostart::normalize_windows_shell_path(path))
+                    .arg(mdm_ipc::autostart::normalize_windows_shell_path(path))
                     .spawn()?;
             } else {
                 Command::new("explorer")
-                    .raw_arg(mdm_app::autostart::format_windows_explorer_select_arg(path))
+                    .raw_arg(mdm_ipc::autostart::format_windows_explorer_select_arg(path))
                     .spawn()?;
             }
         } else {
             Command::new("cmd")
                 .args(["/C", "start", ""])
-                .arg(mdm_app::autostart::normalize_windows_shell_path(path))
+                .arg(mdm_ipc::autostart::normalize_windows_shell_path(path))
                 .creation_flags(0x0800_0000)
                 .spawn()?;
         }

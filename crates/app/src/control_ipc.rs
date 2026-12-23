@@ -1,8 +1,12 @@
 //! Local single-core JSON-RPC control plane over loopback TCP with per-instance HMAC/token
 //! discovery file (`<data_dir>/control.endpoint.json`), bounded 256 KiB frames, and constant-time auth.
 
-use mdm_ipc::{ErrorCode, ErrorDetail, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, validate_raw_frame};
-use serde::{Deserialize, Serialize};
+pub use mdm_ipc::client::{
+    ControlIpcClient, ControlIpcSession, ENDPOINT_FILE_NAME, EndpointInfo, IpcClientError,
+    IpcRequest, IpcResponse, endpoint_file_path,
+};
+
+use mdm_ipc::{ErrorCode, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, validate_raw_frame};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -14,62 +18,6 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uuid::Uuid;
-
-pub const ENDPOINT_FILE_NAME: &str = "control.endpoint.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EndpointInfo {
-    pub protocol_version: u16,
-    pub addr: String,
-    pub token: String,
-    pub pid: u32,
-    pub data_dir: String,
-    pub log_dir: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IpcRequest {
-    pub version: u16,
-    pub token: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IpcResponse {
-    pub ok: bool,
-    pub exit_code: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ErrorDetail>,
-}
-
-impl IpcResponse {
-    pub fn ok(data: serde_json::Value) -> Self {
-        Self {
-            ok: true,
-            exit_code: 0,
-            data: Some(data),
-            error: None,
-        }
-    }
-
-    pub fn err(exit_code: i32, code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            exit_code,
-            data: None,
-            error: Some(ErrorDetail {
-                code,
-                message: message.into(),
-                retryable: false,
-                retry_after_ms: None,
-            }),
-        }
-    }
-}
 
 pub struct PendingIpcCall {
     pub request: IpcRequest,
@@ -95,10 +43,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-pub fn endpoint_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(ENDPOINT_FILE_NAME)
 }
 
 fn write_endpoint_file(path: &Path, info: &EndpointInfo) -> std::io::Result<()> {
@@ -221,12 +165,12 @@ impl Drop for ControlIpcServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        if let Ok(bytes) = fs::read(&self.endpoint_path) {
-            if let Ok(info) = serde_json::from_slice::<EndpointInfo>(&bytes) {
-                if info.pid == self.pid && info.token == self.token {
-                    let _ = fs::remove_file(&self.endpoint_path);
-                }
-            }
+        if let Ok(bytes) = fs::read(&self.endpoint_path)
+            && let Ok(info) = serde_json::from_slice::<EndpointInfo>(&bytes)
+            && info.pid == self.pid
+            && info.token == self.token
+        {
+            let _ = fs::remove_file(&self.endpoint_path);
         }
     }
 }
@@ -250,7 +194,6 @@ fn handle_connection(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
 
-    // Support both legacy one-shot TCP clients and zero-handshake keep-alive pipelines (MCP/NMHost/batch).
     loop {
         line.clear();
         let read_res = (&mut reader)
@@ -303,10 +246,7 @@ fn dispatch_frame_line(
         return Err(IpcResponse::err(2, ErrorCode::InvalidRequest, "Empty IPC request"));
     }
 
-    validate_raw_frame(trimmed.as_bytes()).map_err(|e| {
-        let code_num = if e.code == ErrorCode::TooLarge { 2 } else { 2 };
-        IpcResponse::err(code_num, e.code, e.message)
-    })?;
+    validate_raw_frame(trimmed.as_bytes()).map_err(|e| IpcResponse::err(2, e.code, e.message))?;
 
     let req: IpcRequest = serde_json::from_str(trimmed).map_err(|e| {
         IpcResponse::err(2, ErrorCode::InvalidRequest, format!("Invalid IpcRequest JSON: {}", e))
@@ -352,64 +292,4 @@ fn dispatch_frame_line(
     reply_rx
         .recv_timeout(Duration::from_secs(30))
         .map_err(|_| IpcResponse::err(10, ErrorCode::InternalError, "Core service request timed out"))
-}
-
-#[derive(Debug, Clone)]
-pub enum IpcClientError {
-    ServiceUnreachable(String),
-    ProtocolError(String),
-}
-
-pub struct ControlIpcClient;
-
-impl ControlIpcClient {
-    pub fn load_endpoint(data_dir: &Path) -> Option<EndpointInfo> {
-        let bytes = fs::read(endpoint_file_path(data_dir)).ok()?;
-        serde_json::from_slice::<EndpointInfo>(&bytes).ok()
-    }
-
-    pub fn send_request(
-        data_dir: &Path,
-        command: &str,
-        args: serde_json::Value,
-        timeout_ms: u64,
-    ) -> Result<IpcResponse, IpcClientError> {
-        let endpoint = Self::load_endpoint(data_dir).ok_or_else(|| {
-            IpcClientError::ServiceUnreachable(format!(
-                "No active RushDrop endpoint at {}",
-                endpoint_file_path(data_dir).display()
-            ))
-        })?;
-        let addr: SocketAddr = endpoint.addr.parse().map_err(|e| {
-            IpcClientError::ServiceUnreachable(format!("Invalid endpoint address: {}", e))
-        })?;
-        let timeout = Duration::from_millis(timeout_ms.max(200));
-        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
-            IpcClientError::ServiceUnreachable(format!("Failed to connect to {}: {}", addr, e))
-        })?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-
-        let req = IpcRequest {
-            version: PROTOCOL_VERSION_V1,
-            token: endpoint.token,
-            command: command.to_string(),
-            args,
-        };
-        let mut encoded = serde_json::to_string(&req)
-            .map_err(|e| IpcClientError::ProtocolError(e.to_string()))?;
-        encoded.push('\n');
-        stream
-            .write_all(encoded.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|e| IpcClientError::ServiceUnreachable(e.to_string()))?;
-
-        let mut resp_line = String::new();
-        BufReader::new(stream)
-            .read_line(&mut resp_line)
-            .map_err(|e| IpcClientError::ProtocolError(format!("Failed to read IPC response: {}", e)))?;
-        serde_json::from_str::<IpcResponse>(resp_line.trim())
-            .map_err(|e| IpcClientError::ProtocolError(format!("Invalid IPC response JSON: {}", e)))
-    }
 }

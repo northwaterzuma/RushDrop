@@ -45,3 +45,15 @@ mdm-ipc = { path = "crates/ipc" }
 mdm-engine = { path = "crates/engine" }
 mdm-tools = { path = "crates/tools" }
 mdm-app = { path = "crates/app" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

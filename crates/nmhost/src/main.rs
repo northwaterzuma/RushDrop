@@ -1,4 +1,4 @@
-use mdm_app::{default_data_directory, default_log_directory};
+use mdm_ipc::{default_data_directory, default_log_directory};
 use rushdrop_nmhost::{
     NativeHostSession, load_allowed_origins_from_manifest, resolve_caller_origin_from_args,
 };
@@ -17,14 +17,14 @@ fn collect_allowed_origins(data_dir: &std::path::Path) -> Vec<String> {
     let mut set = BTreeSet::new();
     set.insert(format!(
         "chrome-extension://{}/",
-        mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID
+        mdm_ipc::autostart::OFFICIAL_CHROME_EXTENSION_ID
     ));
     set.insert(format!(
         "moz-addon://{}/",
-        mdm_app::autostart::OFFICIAL_FIREFOX_EXTENSION_ID
+        mdm_ipc::autostart::OFFICIAL_FIREFOX_EXTENSION_ID
     ));
-    for store_id in mdm_app::autostart::OFFICIAL_STORE_CHROME_IDS {
-        if let Some(canon) = mdm_app::autostart::canonical_extension_origin(store_id) {
+    for store_id in mdm_ipc::autostart::OFFICIAL_STORE_CHROME_IDS {
+        if let Some(canon) = mdm_ipc::autostart::canonical_extension_origin(store_id) {
             set.insert(canon);
         }
     }
@@ -32,8 +32,8 @@ fn collect_allowed_origins(data_dir: &std::path::Path) -> Vec<String> {
     set.insert("chrome-extension://rustcatchprodid00000000000000000/".to_string());
 
     let manifest_names = [
-        mdm_app::autostart::NMH_MANIFEST_FILENAME,
-        mdm_app::autostart::NMH_FIREFOX_MANIFEST_FILENAME,
+        mdm_ipc::autostart::NMH_MANIFEST_FILENAME,
+        mdm_ipc::autostart::NMH_FIREFOX_MANIFEST_FILENAME,
     ];
     for name in manifest_names {
         for origin in load_allowed_origins_from_manifest(&data_dir.join(name)) {
@@ -53,7 +53,7 @@ fn collect_allowed_origins(data_dir: &std::path::Path) -> Vec<String> {
         .or_else(|_| std::env::var("RUSTCATCH_ALLOWED_ORIGINS"))
     {
         for raw in env_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(canon) = mdm_app::autostart::canonical_extension_origin(raw) {
+            if let Some(canon) = mdm_ipc::autostart::canonical_extension_origin(raw) {
                 set.insert(canon);
             } else {
                 set.insert(raw.to_string());

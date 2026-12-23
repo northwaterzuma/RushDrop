@@ -2436,9 +2436,12 @@ where
     }
 
     if let Some(err) = first_error {
-        let mut rt = runtime.lock().unwrap();
-        rt.generation += 1;
-        let _ = save_runtime_checkpoint(&rt);
+        let checkpoint = {
+            let mut rt = runtime.lock().unwrap();
+            rt.generation += 1;
+            build_runtime_checkpoint(&rt)
+        };
+        let _ = checkpoint.save_durable_if_newer(&state_path);
         return Err(err);
     }
 

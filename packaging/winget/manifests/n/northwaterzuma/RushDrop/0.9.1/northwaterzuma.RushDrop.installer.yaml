@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: northwaterzuma.RushDrop
-PackageVersion: 0.8.0
+PackageVersion: 0.9.1
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -8,10 +8,10 @@ NestedInstallerFiles:
     PortableCommandAlias: rushdrop
   - RelativeFilePath: rushdrop-cli.exe
     PortableCommandAlias: rushdrop-cli
-ReleaseDate: 2026-12-22
+ReleaseDate: 2026-12-20
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/northwaterzuma/RushDrop/releases/download/v0.8.0/rushdrop-win64-portable.zip
-    InstallerSha256: 1F1DF0BC079AB1EEC9E17455078D08527AE9D3F6492362157D729CE517635918
+    InstallerUrl: https://github.com/northwaterzuma/RushDrop/releases/download/v0.9.1/rushdrop-win64-portable.zip
+    InstallerSha256: 174ECE828089EC9606C75CC32DCA543060B6E8AC1807FC7094DA4DC77AA1EF4E
 ManifestType: installer
 ManifestVersion: 1.6.0

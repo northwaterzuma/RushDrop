@@ -2,7 +2,7 @@ use mdm_ipc::{
     ControlIpcSession, TaskCoordinator, default_data_directory, default_log_directory,
 };
 use rushdrop_mcp::{McpBackend, McpServer};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 

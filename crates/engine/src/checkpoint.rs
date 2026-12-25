@@ -4,7 +4,7 @@ use mdm_ipc::{ErrorCode, ErrorDetail, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,8 +167,27 @@ pub fn reconcile_startup_checkpoint(ckpt: &TransferCheckpoint) -> Result<CrashRe
         if let Some(expected_len) = ckpt.total_bytes {
             let synced_total: u64 = ckpt.synced_intervals.iter().map(|i| i.len()).sum();
             if meta.len() == expected_len && synced_total == expected_len {
-                let data = fs::read(final_p).unwrap_or_default();
-                let actual_sha = hex::encode(Sha256::digest(&data));
+                let mut f = File::open(final_p).map_err(|e| ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: e.to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| ErrorDetail {
+                        code: ErrorCode::InternalError,
+                        message: e.to_string(),
+                        retryable: false,
+                        retry_after_ms: None,
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let actual_sha = hex::encode(hasher.finalize());
                 if let Some(exp_sha) = &ckpt.expected_sha256 {
                     if &actual_sha != exp_sha {
                         return Ok(CrashReconcileOutcome::ForeignFileCollision {

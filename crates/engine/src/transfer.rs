@@ -19,19 +19,22 @@ use crate::rate_limiter::SharedRateLimiter;
 use mdm_ipc::{CollisionPolicy, ErrorCode, ErrorDetail, sanitize_file_name};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use url::Url;
 
 const MAX_REDIRECTS: usize = 10;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const SEGMENT_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const SEGMENT_FLUSH_MAX_AGE_MS: u64 = 100;
 const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
+const PERIODIC_CHECKPOINT_MIN_INTERVAL_MS: u64 = 2_000;
 const DEFAULT_SLOW_RESCUE_GRACE_MS: u64 = 8_000;
 const DEFAULT_RAMP_INTERVAL_MS: u64 = 3_000;
 const DEFAULT_GLOBAL_CONNECTION_BUDGET: usize = 64;
@@ -374,6 +377,7 @@ struct PlannerRuntime {
     task_id: String,
     generation: u64,
     last_checkpoint_bytes: u64,
+    last_checkpoint_at: Instant,
     active_workers: usize,
     resumed_from_bytes: u64,
     started_at: Instant,
@@ -407,6 +411,8 @@ pub(crate) fn build_http_client(
 ) -> Result<reqwest::Client, ErrorDetail> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
         .connect_timeout(connect_timeout);
 
     if let Some(timeout) = total_timeout {
@@ -474,6 +480,89 @@ pub(crate) fn build_http_client(
         retryable: false,
         retry_after_ms: None,
     })
+}
+
+/// Returns a process-wide pooled `reqwest::Client` keyed by `(network_mode, effective_proxy)`
+/// so multi-file downloads (e.g. Hugging Face repos) reuse live TLS sessions and HTTP keep-alive sockets.
+pub(crate) fn pooled_http_client(
+    network_mode: &str,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client, ErrorDetail> {
+    static POOL: OnceLock<Mutex<HashMap<(String, Option<String>), reqwest::Client>>> =
+        OnceLock::new();
+    let mode = normalize_network_mode(network_mode);
+    let proxy_key = if mode == "manual" {
+        proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_proxy_url_for_remote_dns)
+    } else {
+        None
+    };
+    let key = (mode.clone(), proxy_key.clone());
+    let map = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(existing.clone());
+    }
+    let fresh = build_http_client(&mode, proxy_key.as_deref(), Duration::from_secs(20), None)?;
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, fresh.clone());
+    }
+    Ok(fresh)
+}
+
+#[cfg(windows)]
+fn write_all_at_offset(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), ErrorDetail> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let written = file.seek_write(buf, offset).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to write part file at offset {}: {}", offset, e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        if written == 0 {
+            return Err(ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: "Zero-byte write to part file".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        offset += written as u64;
+        buf = &buf[written..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> Result<(), ErrorDetail> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset).map_err(|e| ErrorDetail {
+        code: ErrorCode::DiskFull,
+        message: format!("Failed to write part file at offset {}: {}", offset, e),
+        retryable: false,
+        retry_after_ms: None,
+    })
+}
+
+fn flush_segment_buffer(
+    file: &File,
+    buf_base_offset: &mut u64,
+    buf: &mut Vec<u8>,
+) -> Result<(), ErrorDetail> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    write_all_at_offset(file, *buf_base_offset, buf)?;
+    *buf_base_offset += buf.len() as u64;
+    buf.clear();
+    Ok(())
 }
 
 /// Probes network/proxy reachability against `target_url` with credential redaction and zero silent fallback.
@@ -1144,34 +1233,19 @@ pub(crate) async fn acquire_rate_budget(
     }
 }
 
-async fn write_chunk_rate_limited(
-    file: &mut File,
+async fn write_chunk_rate_limited_buffered(
+    buf: &mut Vec<u8>,
     write_offset: &mut u64,
     bytes: &[u8],
     limiter: &SharedRateLimiter,
     cancel_flag: &AtomicBool,
 ) -> Result<(), ErrorDetail> {
     let mut pos = 0usize;
-    let mut cursor_offset: Option<u64> = None;
     while pos < bytes.len() {
         let granted = acquire_rate_budget(limiter, bytes.len() - pos, cancel_flag).await?;
         let slice = &bytes[pos..pos + granted];
-        if cursor_offset != Some(*write_offset) {
-            file.seek(SeekFrom::Start(*write_offset)).map_err(|e| ErrorDetail {
-                code: ErrorCode::DiskFull,
-                message: format!("Failed to seek part file: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-        }
-        file.write_all(slice).map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to write part file: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
+        buf.extend_from_slice(slice);
         *write_offset += granted as u64;
-        cursor_offset = Some(*write_offset);
         pos += granted;
     }
     Ok(())
@@ -1181,6 +1255,7 @@ async fn run_segment_worker<P, F>(
     worker_id: String,
     preassigned_lease: Option<crate::planner::SegmentLease>,
     client: reqwest::Client,
+    part_file: Arc<File>,
     effective_url: String,
     forward_creds: bool,
     url_creds: Option<(String, String)>,
@@ -1213,7 +1288,7 @@ where
             });
         }
 
-        let (lease, baseline_validator, part_path, has_nonzero) = {
+        let (lease, baseline_validator, has_nonzero) = {
             let mut rt = runtime.lock().unwrap();
             let next_lease = match pending_lease.take() {
                 Some(l) => Some(l),
@@ -1224,12 +1299,7 @@ where
             };
             rt.active_workers += 1;
             let has_nonzero = rt.planner.has_committed_nonzero_segments();
-            (
-                lease,
-                rt.validator.clone(),
-                rt.part_path.clone(),
-                has_nonzero,
-            )
+            (lease, rt.validator.clone(), has_nonzero)
         };
 
         let mut seg_gen = lease.generation;
@@ -1370,22 +1440,136 @@ where
             }
         };
 
-        let mut part_file = OpenOptions::new()
-            .write(true)
-            .open(&part_path)
-            .map_err(|e| ErrorDetail {
-                code: ErrorCode::InternalError,
-                message: format!("Failed to open part file for segment write: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
+        let effective_buf_limit =
+            SEGMENT_WRITE_BUFFER_BYTES.min((config.checkpoint_interval_bytes as usize).max(16 * 1024));
+        let mut write_buf = Vec::with_capacity(effective_buf_limit.min(
+            target_end.saturating_sub(req_start).max(16 * 1024) as usize,
+        ));
+        let mut buf_base_offset = write_offset;
+        let mut last_flush_at = Instant::now();
 
         let mut received_this_resp = 0u64;
         let mut split_aborted = false;
 
+        // Flush helper: writes buffered bytes to disk ONLY if still owned, clamped to current target_end,
+        // and commits `buf_base_offset` to the planner strictly AFTER the OS write succeeds.
+        let flush_and_commit = |buf: &mut Vec<u8>,
+                                base_off: &mut u64,
+                                w_off: &mut u64,
+                                cur_gen: &mut u64,
+                                cur_end: &mut u64,
+                                aborted: &mut bool|
+         -> Result<(Option<TransferProgress>, Option<(TransferCheckpoint, PathBuf)>), ErrorDetail> {
+            if buf.is_empty() {
+                return Ok((None, None));
+            }
+            if downgraded_single_stream {
+                flush_segment_buffer(&part_file, base_off, buf)?;
+                *w_off = *base_off;
+                return Ok((None, None));
+            }
+            // Verify ownership & latest bounds BEFORE writing so an evicted worker never clobbers a rescuer.
+            let allowed_len = {
+                let rt = runtime.lock().unwrap();
+                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
+                    *aborted = true;
+                    buf.clear();
+                    return Ok((None, None));
+                }
+                if let Some((latest_gen, _, latest_end)) = rt.planner.segment_bounds(lease.segment_id) {
+                    if latest_gen != *cur_gen {
+                        *cur_gen = latest_gen;
+                        *cur_end = latest_end;
+                    }
+                }
+                let rem = cur_end.saturating_sub(*base_off) as usize;
+                buf.len().min(rem)
+            };
+            if allowed_len == 0 {
+                *aborted = true;
+                buf.clear();
+                return Ok((None, None));
+            }
+            write_all_at_offset(&part_file, *base_off, &buf[..allowed_len])?;
+            *base_off += allowed_len as u64;
+            *w_off = *base_off;
+            buf.clear();
+
+            let mut emit_progress = None;
+            let mut pending_checkpoint = None;
+            {
+                let mut rt = runtime.lock().unwrap();
+                match rt.planner.commit_progress_by_worker(
+                    &worker_id,
+                    lease.segment_id,
+                    *cur_gen,
+                    *base_off,
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.code == ErrorCode::RevisionConflict => {
+                        if rt.planner.segment_owner(lease.segment_id) == Some(worker_id.as_str())
+                            && let Some((new_gen, _, new_end)) =
+                                rt.planner.segment_bounds(lease.segment_id)
+                        {
+                            *cur_gen = new_gen;
+                            *cur_end = new_end;
+                            if *base_off <= *cur_end {
+                                let _ = rt.planner.commit_progress_by_worker(
+                                    &worker_id,
+                                    lease.segment_id,
+                                    *cur_gen,
+                                    *base_off,
+                                );
+                            }
+                        }
+                        *aborted = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+
+                let committed = rt.planner.total_committed_bytes();
+                let now = Instant::now();
+                if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
+                    rt.last_progress_emit = now;
+                    let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+                    let delta = committed.saturating_sub(rt.resumed_from_bytes);
+                    let speed_bps = ((delta as f64) / elapsed) as u64;
+                    emit_progress = Some(TransferProgress {
+                        bytes_received: committed,
+                        total_bytes: rt.validator.total_bytes,
+                        speed_bps,
+                        active_segments: rt.active_workers,
+                    });
+                }
+                let min_ckpt_ms = if config.checkpoint_interval_bytes >= DEFAULT_CHECKPOINT_INTERVAL_BYTES {
+                    PERIODIC_CHECKPOINT_MIN_INTERVAL_MS
+                } else {
+                    0
+                };
+                if committed.saturating_sub(rt.last_checkpoint_bytes)
+                    >= config.checkpoint_interval_bytes
+                    && now.duration_since(rt.last_checkpoint_at)
+                        >= Duration::from_millis(min_ckpt_ms)
+                {
+                    rt.generation += 1;
+                    rt.last_checkpoint_bytes = committed;
+                    rt.last_checkpoint_at = now;
+                    pending_checkpoint = Some((build_runtime_checkpoint(&rt), rt.state_path.clone()));
+                }
+            }
+            Ok((emit_progress, pending_checkpoint))
+        };
+
         loop {
             if cancel_flag.load(Ordering::Acquire) {
-                drop(part_file);
+                let _ = flush_and_commit(
+                    &mut write_buf,
+                    &mut buf_base_offset,
+                    &mut write_offset,
+                    &mut seg_gen,
+                    &mut target_end,
+                    &mut split_aborted,
+                );
                 let mut rt = runtime.lock().unwrap();
                 rt.planner.release_worker(lease.segment_id, &worker_id);
                 rt.active_workers = rt.active_workers.saturating_sub(1);
@@ -1430,8 +1614,8 @@ where
                 (chunk.len() as u64).min(rem) as usize
             };
 
-            write_chunk_rate_limited(
-                &mut part_file,
+            write_chunk_rate_limited_buffered(
+                &mut write_buf,
                 &mut write_offset,
                 &chunk[..slice_len],
                 &limiter,
@@ -1439,65 +1623,24 @@ where
             )
             .await?;
 
-            if !downgraded_single_stream {
-                let mut emit_progress = None;
-                let mut pending_checkpoint = None;
-                {
-                    let mut rt = runtime.lock().unwrap();
-                    match rt.planner.commit_progress_by_worker(
-                        &worker_id,
-                        lease.segment_id,
-                        seg_gen,
-                        write_offset,
-                    ) {
-                        Ok(()) => {}
-                        Err(e) if e.code == ErrorCode::RevisionConflict => {
-                            if rt.planner.segment_owner(lease.segment_id) == Some(worker_id.as_str())
-                            {
-                                if let Some((new_gen, _, new_end)) =
-                                    rt.planner.segment_bounds(lease.segment_id)
-                                {
-                                    seg_gen = new_gen;
-                                    target_end = new_end;
-                                    if write_offset <= target_end {
-                                        let _ = rt.planner.commit_progress_by_worker(
-                                            &worker_id,
-                                            lease.segment_id,
-                                            seg_gen,
-                                            write_offset,
-                                        );
-                                    }
-                                }
-                            }
-                            split_aborted = true;
-                        }
-                        Err(e) => return Err(e),
-                    }
+            let should_flush = write_buf.len() >= effective_buf_limit
+                || (!downgraded_single_stream && write_offset >= target_end)
+                || last_flush_at.elapsed() >= Duration::from_millis(SEGMENT_FLUSH_MAX_AGE_MS);
 
-                    let committed = rt.planner.total_committed_bytes();
-                    let now = Instant::now();
-                    if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
-                        rt.last_progress_emit = now;
-                        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
-                        let delta = committed.saturating_sub(rt.resumed_from_bytes);
-                        let speed_bps = ((delta as f64) / elapsed) as u64;
-                        emit_progress = Some(TransferProgress {
-                            bytes_received: committed,
-                            total_bytes: rt.validator.total_bytes,
-                            speed_bps,
-                            active_segments: rt.active_workers,
-                        });
-                    }
-                    if committed.saturating_sub(rt.last_checkpoint_bytes)
-                        >= config.checkpoint_interval_bytes
-                    {
-                        rt.generation += 1;
-                        rt.last_checkpoint_bytes = committed;
-                        pending_checkpoint = Some((build_runtime_checkpoint(&rt), rt.state_path.clone()));
-                    }
-                }
+            if should_flush {
+                last_flush_at = Instant::now();
+                let (emit_progress, pending_checkpoint) = flush_and_commit(
+                    &mut write_buf,
+                    &mut buf_base_offset,
+                    &mut write_offset,
+                    &mut seg_gen,
+                    &mut target_end,
+                    &mut split_aborted,
+                )?;
                 if let Some((ckpt, state_path)) = pending_checkpoint {
-                    let _ = ckpt.save_durable_if_newer(&state_path);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = ckpt.save_durable_if_newer(&state_path);
+                    });
                 }
                 if let Some(p) = emit_progress {
                     on_progress(p);
@@ -1509,13 +1652,22 @@ where
             }
         }
 
-        part_file.flush().map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to flush segment file: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        drop(part_file);
+        let (final_prog, final_ckpt) = flush_and_commit(
+            &mut write_buf,
+            &mut buf_base_offset,
+            &mut write_offset,
+            &mut seg_gen,
+            &mut target_end,
+            &mut split_aborted,
+        )?;
+        if let Some((ckpt, state_path)) = final_ckpt {
+            tokio::task::spawn_blocking(move || {
+                let _ = ckpt.save_durable_if_newer(&state_path);
+            });
+        }
+        if let Some(p) = final_prog {
+            on_progress(p);
+        }
 
         if !split_aborted && !downgraded_single_stream {
             if let Some(exp_len) = expected_resp_len {
@@ -1556,6 +1708,7 @@ async fn run_endgame_shadow_worker<P, F>(
     shadow_worker_id: String,
     lease: crate::planner::SegmentLease,
     client: reqwest::Client,
+    part_file: Arc<File>,
     effective_url: String,
     forward_creds: bool,
     url_creds: Option<(String, String)>,
@@ -1595,11 +1748,10 @@ where
     }
     let expected_len = (target_end - req_start) as usize;
     let has_proxy = config.effective_proxy_url().is_some();
-    let (baseline_validator, part_path, has_nonzero) = {
+    let (baseline_validator, has_nonzero) = {
         let rt = runtime.lock().unwrap();
         (
             rt.validator.clone(),
-            rt.part_path.clone(),
             rt.planner.has_committed_nonzero_segments(),
         )
     };
@@ -1713,35 +1865,7 @@ where
         }
         let tail_start = (committed - req_start) as usize;
         let tail = &buf[tail_start..];
-        let mut part_file = OpenOptions::new()
-            .write(true)
-            .open(&part_path)
-            .map_err(|e| ErrorDetail {
-                code: ErrorCode::DiskFull,
-                message: format!("Failed to open part file for endgame commit: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-        part_file
-            .seek(SeekFrom::Start(committed))
-            .map_err(|e| ErrorDetail {
-                code: ErrorCode::DiskFull,
-                message: format!("Failed to seek part file for endgame commit: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-        part_file.write_all(tail).map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to write endgame tail: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        part_file.flush().map_err(|e| ErrorDetail {
-            code: ErrorCode::DiskFull,
-            message: format!("Failed to flush endgame tail: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
+        write_all_at_offset(&part_file, committed, tail)?;
 
         let new_gen = rt.planner.next_generation;
         rt.planner.next_generation += 1;
@@ -1780,7 +1904,7 @@ async fn run_single_stream<P, F>(
     cancel_flag: &AtomicBool,
     on_progress: &P,
     on_dialogue: &F,
-) -> Result<(u64, Option<u64>), ErrorDetail>
+) -> Result<(u64, Option<u64>, String), ErrorDetail>
 where
     P: Fn(TransferProgress) + Send + Sync,
     F: Fn(HttpDialogueRecord) + Send + Sync,
@@ -1809,12 +1933,14 @@ where
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| resp.content_length());
 
-    let mut file = File::create(part_path).map_err(|e| ErrorDetail {
+    let raw_file = File::create(part_path).map_err(|e| ErrorDetail {
         code: ErrorCode::DiskFull,
         message: format!("Failed to create part file: {}", e),
         retryable: false,
         retry_after_ms: None,
     })?;
+    let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, raw_file);
+    let mut hasher = Sha256::new();
     let mut written = 0u64;
     let started_at = Instant::now();
     let mut last_emit = Instant::now();
@@ -1824,7 +1950,20 @@ where
         .await
         .map_err(|e| map_reqwest_error(e, has_proxy))?
     {
-        write_chunk_rate_limited(&mut file, &mut written, &chunk, limiter, cancel_flag).await?;
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            let granted = acquire_rate_budget(limiter, chunk.len() - pos, cancel_flag).await?;
+            let slice = &chunk[pos..pos + granted];
+            writer.write_all(slice).map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to write part file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            hasher.update(slice);
+            written += granted as u64;
+            pos += granted;
+        }
         let now = Instant::now();
         if now.duration_since(last_emit) >= Duration::from_millis(100) {
             last_emit = now;
@@ -1837,12 +1976,27 @@ where
             });
         }
     }
-    file.sync_all().map_err(|e| ErrorDetail {
-        code: ErrorCode::InternalError,
-        message: format!("Failed to sync part file: {}", e),
+    writer.flush().map_err(|e| ErrorDetail {
+        code: ErrorCode::DiskFull,
+        message: format!("Failed to flush part file: {}", e),
         retryable: false,
         retry_after_ms: None,
     })?;
+    writer
+        .into_inner()
+        .map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to finalize buffered writer: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?
+        .sync_data()
+        .map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to sync part file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
 
     on_progress(TransferProgress {
         bytes_received: written,
@@ -1850,7 +2004,7 @@ where
         speed_bps: ((written as f64) / started_at.elapsed().as_secs_f64().max(0.05)) as u64,
         active_segments: 0,
     });
-    Ok((written, total_bytes))
+    Ok((written, total_bytes, hex::encode(hasher.finalize())))
 }
 
 /// Rejects headless DASH/fMP4 media segments (starting directly with `moof`/`styp` instead of `ftyp`)
@@ -1958,12 +2112,7 @@ where
     })?;
 
     let has_proxy = config.effective_proxy_url().is_some();
-    let client = build_http_client(
-        &config.network_mode,
-        config.effective_proxy_url(),
-        Duration::from_secs(20),
-        None,
-    )?;
+    let client = pooled_http_client(&config.network_mode, config.effective_proxy_url())?;
     let on_progress = Arc::new(on_progress);
     let on_dialogue = Arc::new(on_dialogue);
 
@@ -1987,8 +2136,8 @@ where
         && probe.validator.can_resume_reliably()
         && probe.validator.total_bytes.unwrap_or(0) > 0;
 
-    if !can_multi {
-        let (written, total_bytes) = run_single_stream(
+    if !can_multi || (config.max_connections <= 1 && !state_path.exists()) {
+        let (written, total_bytes, actual_sha) = run_single_stream(
             &client,
             &probe.effective_url,
             probe.forward_credentials,
@@ -2001,7 +2150,6 @@ where
             on_dialogue.as_ref(),
         )
         .await?;
-        let actual_sha = stream_sha256_file(&part_path)?;
         if let Err(err) = validate_mp4_not_headless_dash_fragment(&part_path, &clean_name) {
             let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&state_path);
@@ -2087,7 +2235,7 @@ where
         SegmentPlanner::with_min_block(total_bytes, config.max_connections, config.min_block_bytes)
     };
 
-    {
+    let shared_part_file = {
         let part_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -2105,7 +2253,8 @@ where
             retryable: false,
             retry_after_ms: None,
         })?;
-    }
+        Arc::new(part_file)
+    };
 
     let mut adaptive = AdaptiveConcurrencyController::new(
         config.max_connections,
@@ -2114,6 +2263,7 @@ where
         resumed_from_bytes,
     );
     let worker_count = adaptive.current_cap.min(planner.segments.len().max(1));
+    let now_init = Instant::now();
     let runtime = Arc::new(Mutex::new(PlannerRuntime {
         planner,
         validator: probe.validator.clone(),
@@ -2124,10 +2274,11 @@ where
         task_id: config.task_id.clone(),
         generation,
         last_checkpoint_bytes: resumed_from_bytes,
+        last_checkpoint_at: now_init,
         active_workers: 0,
         resumed_from_bytes,
-        started_at: Instant::now(),
-        last_progress_emit: Instant::now(),
+        started_at: now_init,
+        last_progress_emit: now_init,
     }));
 
     let mut join_set = JoinSet::new();
@@ -2138,6 +2289,7 @@ where
                          wid: String,
                          preassigned: Option<crate::planner::SegmentLease>| {
         let c = client.clone();
+        let pf = Arc::clone(&shared_part_file);
         let eff = probe.effective_url.clone();
         let cfg = config.clone();
         let lim = limiter.clone();
@@ -2152,6 +2304,7 @@ where
                 wid,
                 preassigned,
                 c,
+                pf,
                 eff,
                 probe.forward_credentials,
                 uc,
@@ -2266,6 +2419,7 @@ where
                 if let Some((swid, lease)) = shadow_opt {
                     *seq += 1;
                     let c = client.clone();
+                    let pf = Arc::clone(&shared_part_file);
                     let eff = probe.effective_url.clone();
                     let cfg = config.clone();
                     let lim = limiter.clone();
@@ -2280,6 +2434,7 @@ where
                             swid,
                             lease,
                             c,
+                            pf,
                             eff,
                             probe.forward_credentials,
                             uc,
@@ -2435,7 +2590,9 @@ where
         }
     }
 
+    join_set.shutdown().await;
     if let Some(err) = first_error {
+        drop(shared_part_file);
         let checkpoint = {
             let mut rt = runtime.lock().unwrap();
             rt.generation += 1;
@@ -2448,10 +2605,9 @@ where
     {
         let rt = runtime.lock().unwrap();
         rt.planner.verify_complete_coverage()?;
-        if let Ok(pf) = OpenOptions::new().read(true).write(true).open(&part_path) {
-            let _ = pf.sync_all();
-        }
     }
+    let _ = shared_part_file.sync_data();
+    drop(shared_part_file);
 
     let final_bytes = runtime.lock().unwrap().planner.total_bytes;
     let actual_sha = stream_sha256_file(&part_path)?;

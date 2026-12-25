@@ -1778,28 +1778,24 @@ fn handle_huggingface_request(
         });
     }
 
+    const HF_SMALL_FILE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+    const HF_SMALL_FILE_CONCURRENCY: usize = 8;
+
     let total_bytes: u64 = sub_files.iter().map(|s| s.size_bytes).sum();
     let mut completed_bytes = 0u64;
     let mut completed_paths: Vec<String> = Vec::new();
+    let mut small_indices: Vec<usize> = Vec::new();
+    let mut large_indices: Vec<usize> = Vec::new();
 
     for idx in 0..sub_files.len() {
-        if cancel_flag.load(Ordering::Acquire) {
-            dialogue.finish("cancelled", Some("Cancelled"), Some("Paused between HF sub-files"));
-            let _ = event_tx.send(WorkerEvent::Cancelled {
-                task_id: request.task_id,
-                attempt_id: request.attempt_id,
-            });
-            return;
-        }
-
         if let Err(err) = mdm_tools::validate_hf_rel_path(&sub_files[idx].rel_path) {
             dialogue.finish("failed", Some("InvalidRequest"), Some(&err.message));
             fail(event_tx, &request.task_id, &request.attempt_id, err);
             return;
         }
-        let rel = sub_files[idx].rel_path.clone();
+        let rel = &sub_files[idx].rel_path;
         let expected_size = sub_files[idx].size_bytes;
-        let dest_path = repo_dir.join(&rel);
+        let dest_path = repo_dir.join(rel);
         if sub_files[idx].completed
             && dest_path.is_file()
             && dest_path.metadata().ok().map(|m| m.len()) == Some(expected_size)
@@ -1808,7 +1804,197 @@ fn handle_huggingface_request(
             completed_paths.push(dest_path.to_string_lossy().to_string());
             continue;
         }
+        if expected_size <= HF_SMALL_FILE_THRESHOLD_BYTES {
+            small_indices.push(idx);
+        } else {
+            large_indices.push(idx);
+        }
+    }
 
+    // Phase 1: Concurrent small-file pipeline (up to 8 parallel single-stream downloads sharing pooled TLS/keep-alive).
+    if !small_indices.is_empty() {
+        let shared_done = Arc::new(std::sync::atomic::AtomicU64::new(completed_bytes));
+        let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let mut prepared = Vec::with_capacity(small_indices.len());
+        for idx in small_indices {
+            let rel = sub_files[idx].rel_path.clone();
+            let dest_path = repo_dir.join(&rel);
+            let sub_out_dir = dest_path.parent().unwrap_or(&repo_dir).to_path_buf();
+            if let Err(e) = std::fs::create_dir_all(&sub_out_dir) {
+                let err = ErrorDetail {
+                    code: ErrorCode::DiskFull,
+                    message: format!("Failed to create sub-directory {}: {}", sub_out_dir.display(), e),
+                    retryable: false,
+                    retry_after_ms: None,
+                };
+                dialogue.finish("failed", Some("DiskFull"), Some(&err.message));
+                fail(event_tx, &request.task_id, &request.attempt_id, err);
+                return;
+            }
+            let sub_filename = dest_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file.bin".to_string());
+            let download_url = mdm_tools::build_hf_resolve_url(
+                &target.endpoint,
+                target.repo_type,
+                &target.repo_id,
+                &target.revision,
+                &rel,
+            );
+            let mut cfg = TransferConfig::new(
+                format!("{}-sub-{}", request.task_id, idx),
+                download_url,
+                sub_out_dir,
+                sub_filename,
+            );
+            cfg.max_connections = 1;
+            cfg.network_mode = request.network_mode.clone();
+            cfg.proxy_url = request.proxy_url.clone();
+            cfg.expected_sha256 = sub_files[idx].lfs_sha256.clone();
+            cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
+            if let Some(tok) = request
+                .hf_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.extra_headers
+                    .insert("Authorization".to_string(), format!("Bearer {}", tok));
+            }
+            prepared.push((idx, cfg));
+        }
+
+        let batch_res: Result<Vec<(usize, mdm_engine::TransferResult)>, ErrorDetail> =
+            tokio_rt.block_on(async {
+                let sem = Arc::new(tokio::sync::Semaphore::new(HF_SMALL_FILE_CONCURRENCY));
+                let mut js = tokio::task::JoinSet::new();
+                for (idx, cfg) in prepared {
+                    let permit = sem.clone().acquire_owned().await.unwrap();
+                    let lim = rate_limiter.clone();
+                    let cf = Arc::clone(cancel_flag);
+                    let prog_tx = event_tx.clone();
+                    let prog_task_id = request.task_id.clone();
+                    let prog_attempt_id = request.attempt_id.clone();
+                    let done_ref = Arc::clone(&shared_done);
+                    let emit_ref = Arc::clone(&last_emit);
+                    let dlg_cb = Arc::clone(&dialogue);
+                    js.spawn(async move {
+                        let _permit = permit;
+                        let last_file_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let lfb = Arc::clone(&last_file_bytes);
+                        let res = execute_http_download(
+                            cfg,
+                            lim,
+                            cf,
+                            move |p| {
+                                let prev = lfb.swap(p.bytes_received, Ordering::Relaxed);
+                                let delta = p.bytes_received.saturating_sub(prev);
+                                let cur = done_ref.fetch_add(delta, Ordering::Relaxed) + delta;
+                                if let Ok(mut guard) = emit_ref.try_lock()
+                                    && guard.elapsed() >= Duration::from_millis(120)
+                                {
+                                    *guard = Instant::now();
+                                    let _ = prog_tx.send(WorkerEvent::Progress {
+                                        task_id: prog_task_id.clone(),
+                                        attempt_id: prog_attempt_id.clone(),
+                                        bytes: cur,
+                                        total_bytes: Some(total_bytes),
+                                        speed_bps: p.speed_bps,
+                                    });
+                                }
+                            },
+                            move |rec| {
+                                dlg_cb.record(
+                                    &rec.event,
+                                    SiteDialogueDetails {
+                                        method: rec.method,
+                                        url: Some(rec.url),
+                                        segment_id: rec.segment_id,
+                                        status_code: rec.status_code,
+                                        req_headers: rec.req_headers,
+                                        resp_headers: rec.resp_headers,
+                                        latency_ms: rec.latency_ms,
+                                        bytes_transferred: rec.bytes_transferred,
+                                        body_preview: None,
+                                        error_code: rec.error_code,
+                                        hint_for_ai: rec.hint_for_ai,
+                                    },
+                                );
+                            },
+                        )
+                        .await;
+                        (idx, res)
+                    });
+                }
+
+                let mut done_list = Vec::new();
+                while let Some(joined) = js.join_next().await {
+                    match joined {
+                        Ok((idx, Ok(res))) => done_list.push((idx, res)),
+                        Ok((_, Err(err))) => {
+                            js.abort_all();
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            js.abort_all();
+                            return Err(ErrorDetail {
+                                code: ErrorCode::InternalError,
+                                message: format!("HF sub-file task panicked: {}", e),
+                                retryable: false,
+                                retry_after_ms: None,
+                            });
+                        }
+                    }
+                }
+                Ok(done_list)
+            });
+
+        match batch_res {
+            Ok(done_list) => {
+                for (idx, res) in done_list {
+                    sub_files[idx].completed = true;
+                    completed_bytes = completed_bytes.saturating_add(res.bytes_received);
+                    completed_paths.push(res.final_path.to_string_lossy().to_string());
+                }
+                let _ = event_tx.send(WorkerEvent::HfSubFilesUpdated {
+                    task_id: request.task_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                    sub_files: sub_files.clone(),
+                    total_bytes,
+                    completed_paths: completed_paths.clone(),
+                });
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => {
+                dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+                let _ = event_tx.send(WorkerEvent::Cancelled {
+                    task_id: request.task_id,
+                    attempt_id: request.attempt_id,
+                });
+                return;
+            }
+            Err(err) => {
+                dialogue.finish("failed", Some(&format!("{:?}", err.code)), Some(&err.message));
+                log(event_tx, &request.task_id, format!("{:?}: {}", err.code, err.message));
+                fail(event_tx, &request.task_id, &request.attempt_id, err);
+                return;
+            }
+        }
+    }
+
+    // Phase 2: Multi-segment large LFS shards (> 4 MiB) using full requested connection count.
+    for idx in large_indices {
+        if cancel_flag.load(Ordering::Acquire) {
+            dialogue.finish("cancelled", Some("Cancelled"), Some("Paused between HF sub-files"));
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+            return;
+        }
+        let rel = sub_files[idx].rel_path.clone();
+        let expected_size = sub_files[idx].size_bytes;
+        let dest_path = repo_dir.join(&rel);
         let sub_out_dir = dest_path.parent().unwrap_or(&repo_dir).to_path_buf();
         if let Err(e) = std::fs::create_dir_all(&sub_out_dir) {
             let err = ErrorDetail {
@@ -1863,7 +2049,7 @@ fn handle_huggingface_request(
             event_tx,
             &request.task_id,
             format!(
-                "HF 子文件 [{}/{}]: {} ({} B)",
+                "HF 大文件 [{}/{}]: {} ({} B)",
                 idx + 1,
                 sub_files.len(),
                 rel,

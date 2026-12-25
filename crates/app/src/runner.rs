@@ -578,9 +578,12 @@ pub fn spawn_worker_with_config(
     let cache = Arc::new(ComponentVerificationCache::new());
     let rate_limiter = SharedRateLimiter::new(0);
     let rate_limit_bps = Arc::new(AtomicU64::new(0));
+    let rt_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(4);
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(rt_workers)
             .enable_all()
             .build()
             .expect("create shared tokio runtime for worker pool"),
@@ -1106,6 +1109,21 @@ fn configure_ytdlp_child_env(
     command.envs(clean_env.iter().cloned());
 }
 
+fn should_use_ytdlp_http_chunk_size(page_url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(page_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "bilibili.com"
+        || host.ends_with(".bilibili.com")
+    {
+        Some("10M")
+    } else {
+        None
+    }
+}
+
 fn needs_chrome_tls_fallback(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -1544,7 +1562,9 @@ fn handle_native_http_request(
         out_dir.clone(),
         request.file_name_hint.clone(),
     );
-    cfg.max_connections = request.max_connections.clamp(1, 16);
+    cfg.max_connections = request
+        .max_connections
+        .clamp(1, mdm_engine::HARD_MAX_CONNECTIONS);
     cfg.network_mode = normalize_network_mode(&request.network_mode);
     cfg.proxy_url = request.proxy_url.clone();
     if let Some(r) = request
@@ -2599,7 +2619,7 @@ fn handle_request(
                 referer: request.referer.as_deref(),
                 impersonate_chrome,
                 legacy_ssl: true,
-                http_chunk_size: Some("10M"),
+                http_chunk_size: should_use_ytdlp_http_chunk_size(page_url),
             },
             &format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
@@ -2770,8 +2790,10 @@ fn handle_request(
         }
     };
 
+    let initial_fragment_concurrency = request.max_connections.clamp(4, 8);
+    let fallback_fragment_concurrency = request.max_connections.clamp(1, 2);
     let mut current_url = request.page_url.clone();
-    let (success, stderr_text) = match run_once(&current_url, false, 4) {
+    let (success, stderr_text) = match run_once(&current_url, false, initial_fragment_concurrency) {
         Ok(RunOnceOutcome::Cancelled) => {
             dialogue.finish(
                 "cancelled",
@@ -2816,7 +2838,7 @@ fn handle_request(
                     },
                 );
                 current_url = real_url;
-                match run_once(&current_url, false, 4) {
+                match run_once(&current_url, false, initial_fragment_concurrency) {
                     Ok(RunOnceOutcome::Cancelled) => {
                         dialogue.finish(
                             "cancelled",
@@ -2863,7 +2885,7 @@ fn handle_request(
                         ..Default::default()
                     },
                 );
-                match run_once(&current_url, true, 1) {
+                match run_once(&current_url, true, fallback_fragment_concurrency) {
                     Ok(RunOnceOutcome::Cancelled) => {
                         dialogue.finish(
                             "cancelled",
@@ -3129,6 +3151,26 @@ mod tests {
         assert!(root.join("unrelated.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ytdlp_http_chunk_size_applies_only_to_rate_limited_cdns() {
+        assert_eq!(
+            should_use_ytdlp_http_chunk_size("https://www.youtube.com/watch?v=demo"),
+            Some("10M")
+        );
+        assert_eq!(
+            should_use_ytdlp_http_chunk_size("https://youtu.be/demo"),
+            Some("10M")
+        );
+        assert_eq!(
+            should_use_ytdlp_http_chunk_size("https://www.bilibili.com/video/BV1demo"),
+            Some("10M")
+        );
+        assert_eq!(
+            should_use_ytdlp_http_chunk_size("https://cdn.example.invalid/vod/master.m3u8"),
+            None
+        );
     }
 
     #[test]

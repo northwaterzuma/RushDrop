@@ -18,7 +18,7 @@
 
 ---
 
-## Download (v0.9.1)
+## Download (v0.9.2)
 
 | Platform | Portable Bundle | Notes |
 | --- | --- | --- |

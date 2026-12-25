@@ -792,20 +792,133 @@ function scoreMediaCandidate(cand) {
   return score;
 }
 
-function pickBestSniffedMedia(tabId) {
+export function pickBestSniffedMedia(tabId, opts = null) {
   if (tabId == null || !tabMediaCandidates.has(tabId)) return null;
   const epoch = getNavEpoch(tabId);
-  let best = null;
-  let bestScore = -1;
+  const playStartedAt =
+    opts && Number.isFinite(Number(opts.playStartedAt)) && Number(opts.playStartedAt) > 0
+      ? Number(opts.playStartedAt)
+      : null;
+
+  const eligible = [];
   for (const cand of tabMediaCandidates.get(tabId).values()) {
     if (cand.navEpoch !== epoch) continue;
+    eligible.push(cand);
+  }
+  if (eligible.length === 0) return null;
+
+  // When the user explicitly started playing a specific video, prefer candidates fetched around/after play start.
+  let pool = eligible;
+  if (playStartedAt !== null) {
+    const windowCands = eligible.filter((c) => Number(c.ts || 0) >= playStartedAt - 2000);
+    if (windowCands.length > 0) {
+      pool = windowCands;
+    }
+  }
+
+  let best = null;
+  let bestScore = -1;
+  let bestTimeDist = Infinity;
+  for (const cand of pool) {
     const score = scoreMediaCandidate(cand);
-    if (!best || score > bestScore || (score === bestScore && (cand.ts || 0) >= (best.ts || 0))) {
+    const timeDist =
+      playStartedAt !== null ? Math.abs(Number(cand.ts || 0) - playStartedAt) : 0;
+    if (!best) {
       best = cand;
       bestScore = score;
+      bestTimeDist = timeDist;
+      continue;
+    }
+    if (playStartedAt !== null && pool !== eligible) {
+      if (timeDist + 1500 < bestTimeDist) {
+        best = cand;
+        bestScore = score;
+        bestTimeDist = timeDist;
+      } else if (Math.abs(timeDist - bestTimeDist) <= 1500 && score > bestScore) {
+        best = cand;
+        bestScore = score;
+        bestTimeDist = timeDist;
+      }
+    } else if (score > bestScore || (score === bestScore && (cand.ts || 0) >= (best.ts || 0))) {
+      best = cand;
+      bestScore = score;
+      bestTimeDist = timeDist;
     }
   }
   return best;
+}
+
+export function resolveDownloadTargetForMessage(msg, tabId, tabUrl, tabTitle = "") {
+  const pageUrl = tabUrl || msg.pageUrl || "";
+  const pageTitle = msg.title || tabTitle || "";
+  const cardVideoUrl =
+    msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
+  if (isCanonicalVideoSitePage(pageUrl)) {
+    return { ok: true, targetUrl: pageUrl, kind: "page_url", hint: "", referer: null };
+  }
+  if (isDirectNonBlobHttpUrl(msg.srcUrl)) {
+    const targetUrl = msg.srcUrl;
+    const detected = isMediaResourceUrl(targetUrl, null);
+    const kind = detected === "hls" ? "hls" : detected === "dash" ? "dash" : "direct_http";
+    const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : detected || "mp4";
+    return {
+      ok: true,
+      targetUrl,
+      kind,
+      hint: filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt),
+      referer: pageUrl
+    };
+  }
+  if (cardVideoUrl) {
+    return { ok: true, targetUrl: cardVideoUrl, kind: "page_url", hint: "", referer: null };
+  }
+  // Multi-video guard: never fall back to another currently playing video's sniffed stream.
+  if (msg.multiVideoPage && !msg.clickedVideoIsPlaying && msg.anotherVideoIsPlaying) {
+    return {
+      ok: false,
+      userHint: "请先播放该视频再点下载",
+      error: "当前页面存在多个视频，请先点击播放目标视频 1 秒后再点该视频的悬浮条，避免误下其他视频"
+    };
+  }
+  const sniffed =
+    tabId != null
+      ? pickBestSniffedMedia(tabId, { playStartedAt: msg.videoPlayStartedAt || null })
+      : null;
+  if (sniffed) {
+    const targetUrl = sniffed.url;
+    const kind = sniffed.kind === "hls" ? "hls" : sniffed.kind === "dash" ? "dash" : "direct_http";
+    const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : sniffed.kind || "mp4";
+    return {
+      ok: true,
+      targetUrl,
+      kind,
+      hint: filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt),
+      referer: sniffed.referer || pageUrl
+    };
+  }
+  if (msg.postPageUrl && /^https?:\/\//i.test(msg.postPageUrl)) {
+    return {
+      ok: true,
+      targetUrl: msg.postPageUrl,
+      kind: "page_url",
+      hint: filenameFromTitle(pageTitle, "mp4"),
+      referer: pageUrl
+    };
+  }
+  if (isFeedOrHomeLandingPage(pageUrl)) {
+    return {
+      ok: false,
+      userHint: "请先播放 1 秒再点下载",
+      error: "当前为信息流首页，请先点击播放该视频 1 秒后再点下载，或进入单条视频详情页"
+    };
+  }
+  return {
+    ok: true,
+    targetUrl: pageUrl,
+    kind: "page_url",
+    hint: filenameFromTitle(pageTitle, "mp4"),
+    referer: pageUrl
+  };
 }
 
 if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
@@ -1134,6 +1247,16 @@ async function syncSiteCookiesToCore(pageUrl) {
   }
 }
 
+if (typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__) {
+  globalThis.__RUSHDROP_TEST_HOOK__.background = {
+    tabMediaCandidates,
+    getNavEpoch,
+    bumpNavEpoch,
+    pickBestSniffedMedia,
+    resolveDownloadTargetForMessage
+  };
+}
+
 if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !msg.type) return false;
@@ -1156,8 +1279,17 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           probeReferer = pageUrl;
         } else if (cardVideoUrl) {
           probeUrl = cardVideoUrl;
+        } else if (msg.multiVideoPage && !msg.clickedVideoIsPlaying && msg.anotherVideoIsPlaying) {
+          sendResponse({
+            ok: false,
+            noStreamYet: true,
+            error: "当前页面存在多个视频，请先点击播放目标视频 1 秒后再探测"
+          });
+          return;
         } else {
-          const sniffed = sender.tab ? pickBestSniffedMedia(sender.tab.id) : null;
+          const sniffed = sender.tab
+            ? pickBestSniffedMedia(sender.tab.id, { playStartedAt: msg.videoPlayStartedAt || null })
+            : null;
           if (sniffed) {
             probeUrl = sniffed.url;
             probeReferer = sniffed.referer || pageUrl;
@@ -1181,51 +1313,21 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       if (msg.type === "rushdrop.download_video") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
         const pageTitle = msg.title || (sender.tab && sender.tab.title) || "";
-        const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
-        let targetUrl;
-        let kind;
-        let hint = "";
-        let referer = null;
-        if (isCanonicalVideoSitePage(pageUrl)) {
-          targetUrl = pageUrl;
-          kind = "page_url";
-        } else if (isDirectNonBlobHttpUrl(msg.srcUrl)) {
-          targetUrl = msg.srcUrl;
-          const detected = isMediaResourceUrl(targetUrl, null);
-          kind = detected === "hls" ? "hls" : detected === "dash" ? "dash" : "direct_http";
-          const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : detected || "mp4";
-          hint = filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt);
-          referer = pageUrl;
-        } else if (cardVideoUrl) {
-          targetUrl = cardVideoUrl;
-          kind = "page_url";
-        } else {
-          const sniffed = sender.tab ? pickBestSniffedMedia(sender.tab.id) : null;
-          if (sniffed) {
-            targetUrl = sniffed.url;
-            kind = sniffed.kind === "hls" ? "hls" : sniffed.kind === "dash" ? "dash" : "direct_http";
-            const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : sniffed.kind || "mp4";
-            hint = filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt);
-            referer = sniffed.referer || pageUrl;
-          } else if (msg.postPageUrl && /^https?:\/\//i.test(msg.postPageUrl)) {
-            targetUrl = msg.postPageUrl;
-            kind = "page_url";
-            hint = filenameFromTitle(pageTitle, "mp4");
-            referer = pageUrl;
-          } else if (isFeedOrHomeLandingPage(pageUrl)) {
-            sendResponse({
-              ok: false,
-              userHint: "请先播放 1 秒再点下载",
-              error: "当前为信息流首页，请先点击播放该视频 1 秒后再点下载，或进入单条视频详情页"
-            });
-            return;
-          } else {
-            targetUrl = pageUrl;
-            kind = "page_url";
-            hint = filenameFromTitle(pageTitle, "mp4");
-            referer = pageUrl;
-          }
+        const resolved = resolveDownloadTargetForMessage(
+          msg,
+          sender.tab ? sender.tab.id : null,
+          pageUrl,
+          pageTitle
+        );
+        if (!resolved.ok) {
+          sendResponse({
+            ok: false,
+            userHint: resolved.userHint,
+            error: resolved.error
+          });
+          return;
         }
+        const { targetUrl, kind, hint, referer } = resolved;
         const promptDialog = msg.promptDialog !== false;
         const qualityOpts = {
           maxHeight: msg.maxHeight || null,

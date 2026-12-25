@@ -318,7 +318,8 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
     );
     assert_eq!(direct_add.data.as_ref().unwrap()["forwarded_to_core"], true);
 
-    // Also verify prompt_dialog: true opens the Desktop DownloadInfo dialog via ui.prompt_download
+    // Headless daemon must reject prompt_dialog: true instead of faking prompted_dialog: true.
+    // GUI DownloadInfo dialog popping is covered by mdm-app's ui_prompt_download_opens_dialog_and_restores_from_tray.
     let prompt_add = send_frame(
         &mut session,
         "task.add",
@@ -340,10 +341,19 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
             "prompt_dialog": true
         }),
     );
-    assert_eq!(prompt_add.data.as_ref().unwrap()["forwarded_to_core"], true);
-    assert_eq!(prompt_add.data.as_ref().unwrap()["prompted_dialog"], true);
+    assert_eq!(prompt_add.data.as_ref().unwrap()["forwarded_to_core"], false);
+    let fwd_err = prompt_add.data.as_ref().unwrap()["forward_error"]
+        .as_str()
+        .unwrap_or("");
+    // Headless daemon returns HEADLESS_NO_GUI; nmhost either surfaces it directly or refuses to kill
+    // an active headless download with the Chinese user-facing protection message.
+    assert!(
+        fwd_err.contains("HEADLESS_NO_GUI") || fwd_err.contains("后台无头服务正在执行"),
+        "expected HEADLESS_NO_GUI or active-download protection message, got: {}",
+        fwd_err
+    );
     let ui_st = ControlIpcClient::send_request(&data_dir, "ui.status", json!({}), 2000).unwrap();
-    assert_eq!(ui_st.data.as_ref().unwrap()["open_dialog"], "DownloadInfo");
+    assert_ne!(ui_st.data.as_ref().unwrap()["open_dialog"], "DownloadInfo");
 
     // Empty media.formats url must cleanly reject with InvalidRequest
     let bad_fmt = send_frame(
@@ -684,4 +694,52 @@ fn test_unlisted_firefox_addon_id_rejected() {
         resp.error.as_ref().unwrap().code,
         mdm_ipc::ErrorCode::PermissionDenied
     );
+}
+
+#[test]
+fn headless_core_rejects_ui_prompt_download_with_headless_no_gui() {
+    let root = temp_dir("rc-headless-no-gui");
+    let data_dir = root.join("data");
+    let log_dir = root.join("logs");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    let d_clone = data_dir.clone();
+    let l_clone = log_dir.clone();
+    let daemon_thread = thread::spawn(move || {
+        run_headless_daemon(d_clone, l_clone).unwrap();
+    });
+
+    let wait_start = Instant::now();
+    while !data_dir.join("control.endpoint.json").is_file() {
+        assert!(wait_start.elapsed() < Duration::from_secs(5), "headless endpoint missing");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let status_resp = ControlIpcClient::send_request(
+        &data_dir,
+        "daemon.status",
+        json!({}),
+        3000,
+    )
+    .expect("daemon.status");
+    assert!(status_resp.ok);
+    let st_data = status_resp.data.unwrap();
+    assert_eq!(st_data["has_gui_frontend"], false);
+    assert_eq!(st_data["active_tasks"], 0);
+
+    let prompt_resp = ControlIpcClient::send_request(
+        &data_dir,
+        "ui.prompt_download",
+        json!({ "url": "https://example.com/demo.mp4", "force_dialog": true }),
+        3000,
+    )
+    .expect("ui.prompt_download response");
+    assert!(!prompt_resp.ok, "headless core must not fake prompted: true");
+    let err_msg = prompt_resp.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
+    assert!(err_msg.contains("HEADLESS_NO_GUI"), "unexpected error: {}", err_msg);
+
+    let _ = ControlIpcClient::send_request(&data_dir, "daemon.stop", json!({}), 3000);
+    let _ = daemon_thread.join();
+    let _ = std::fs::remove_dir_all(&root);
 }

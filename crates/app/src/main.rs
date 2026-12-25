@@ -6,8 +6,8 @@ use mdm_app::clipboard::{
 };
 use mdm_app::theme::format_speed;
 use mdm_app::tray::{
-    TrayEvent, find_current_thread_window_by_title, native_hide_window, native_post_close_window,
-    native_show_and_focus_window,
+    TrayEvent, find_current_thread_window_by_title, find_process_window_by_title,
+    native_hide_window, native_post_close_window, native_show_and_focus_window,
 };
 use mdm_app::ui::AppAction;
 use mdm_ipc::TaskState;
@@ -75,13 +75,16 @@ impl eframe::App for SharedDesktopApp {
                 self.main_hwnd.store(hwnd, Ordering::Release);
             }
         }
-        let enforce_native_hide = {
+        let (enforce_native_hide, enforce_native_show) = {
             let mut guard = self.inner.lock().unwrap();
             let had_startup_hide = guard.startup_hide_frames_remaining > 0;
+            let was_pending_show = guard.pending_show_window;
             guard.update(ctx, frame);
-            had_startup_hide && guard.hidden_to_tray
+            (had_startup_hide && guard.hidden_to_tray, was_pending_show)
         };
-        if enforce_native_hide && hwnd != 0 {
+        if enforce_native_show && hwnd != 0 {
+            native_show_and_focus_window(hwnd);
+        } else if enforce_native_hide && hwnd != 0 {
             native_hide_window(hwnd);
         }
     }
@@ -181,7 +184,7 @@ fn spawn_background_reactor(
                     countdown_active = app.shutdown_countdown.active;
 
                     let should_quit = ipc_stop || app.force_quit;
-                    let should_show = std::mem::take(&mut app.pending_show_window);
+                    let should_show = app.pending_show_window;
                     let should_hide = std::mem::take(&mut app.pending_hide_window);
                     let visible = !app.hidden_to_tray || app.open_dialog.is_some();
                     if should_quit {
@@ -200,7 +203,13 @@ fn spawn_background_reactor(
                     (should_quit, should_show, should_hide, visible)
                 };
 
-                let hwnd = main_hwnd.load(Ordering::Acquire);
+                let mut hwnd = main_hwnd.load(Ordering::Acquire);
+                if hwnd == 0 && (should_show || should_hide || should_quit) {
+                    hwnd = find_process_window_by_title(MAIN_WINDOW_TITLE);
+                    if hwnd != 0 {
+                        main_hwnd.store(hwnd, Ordering::Release);
+                    }
+                }
                 if should_quit {
                     native_post_close_window(hwnd);
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -209,7 +218,11 @@ fn spawn_background_reactor(
                     std::process::exit(0);
                 }
                 if should_show {
-                    native_show_and_focus_window(hwnd);
+                    if hwnd != 0 {
+                        native_show_and_focus_window(hwnd);
+                        let mut app = shared.lock().unwrap();
+                        app.pending_show_window = false;
+                    }
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

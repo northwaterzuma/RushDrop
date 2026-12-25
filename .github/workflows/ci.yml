@@ -44,6 +44,10 @@ jobs:
         run: |
           python3 scripts/package_extensions.py --verify
 
+      - name: Verify Extension Multi-Video Scoping & Disambiguation
+        run: |
+          node tests/test_extension_multivideo.mjs
+
   rust-matrix-build:
     name: Rust Build & Test (${{ matrix.os }})
     needs: offline-contracts-and-suite

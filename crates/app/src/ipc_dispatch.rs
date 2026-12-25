@@ -105,12 +105,27 @@ fn parse_engine_mode(raw: Option<&str>) -> Result<DownloadEngineMode, IpcRespons
 }
 
 impl RustCatchDesktopApp {
+    fn active_task_count(&self) -> usize {
+        self.coordinator
+            .tasks
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    TaskState::Running | TaskState::Resolving | TaskState::Finishing
+                )
+            })
+            .count()
+    }
+
     pub fn sync_fast_ipc_snapshot(&self) {
         if let Some(ref srv) = self.ipc_server {
             srv.update_fast_snapshot(crate::control_ipc::FastReadSnapshot {
                 pid: std::process::id(),
                 task_count: self.coordinator.tasks.len(),
+                active_tasks: self.active_task_count(),
                 queue_running: self.queue_running,
+                has_gui_frontend: self.has_gui_frontend,
             });
         }
     }
@@ -512,7 +527,9 @@ impl RustCatchDesktopApp {
                 IpcResponse::ok(serde_json::json!({
                     "pid": std::process::id(),
                     "task_count": self.coordinator.tasks.len(),
+                    "active_tasks": self.active_task_count(),
                     "queue_running": self.queue_running,
+                    "has_gui_frontend": self.has_gui_frontend,
                 })),
                 false,
             ),
@@ -2399,6 +2416,13 @@ impl RustCatchDesktopApp {
         if self.browser_auto_start_without_dialog && !force_dialog {
             return self.ipc_task_add(args);
         }
+        if !self.has_gui_frontend {
+            return IpcResponse::err(
+                3,
+                ErrorCode::ToolUnavailable,
+                "HEADLESS_NO_GUI: Core service is running headless without GUI window",
+            );
+        }
         let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
         };
@@ -2642,6 +2666,7 @@ pub fn run_headless_daemon_with_options(
     nas_mode: bool,
 ) -> std::io::Result<()> {
     let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
+    app.has_gui_frontend = false;
     app.lan_drop_nas_mode = nas_mode;
 
     if let Ok(dl_dir) = std::env::var("RUSHDROP_DOWNLOAD_DIR") {

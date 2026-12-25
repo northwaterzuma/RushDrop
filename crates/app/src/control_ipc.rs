@@ -66,7 +66,9 @@ fn write_endpoint_file(path: &Path, info: &EndpointInfo) -> std::io::Result<()> 
 pub struct FastReadSnapshot {
     pub pid: u32,
     pub task_count: usize,
+    pub active_tasks: usize,
     pub queue_running: bool,
+    pub has_gui_frontend: bool,
 }
 
 pub struct ControlIpcServer {
@@ -274,7 +276,9 @@ fn dispatch_frame_line(
         return Ok(IpcResponse::ok(serde_json::json!({
             "pid": snap.pid,
             "task_count": snap.task_count,
+            "active_tasks": snap.active_tasks,
             "queue_running": snap.queue_running,
+            "has_gui_frontend": snap.has_gui_frontend,
         })));
     }
 

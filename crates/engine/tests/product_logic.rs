@@ -196,6 +196,30 @@ fn test_byte_interval_len() {
     assert!(ByteInterval { start: 30, end: 10 }.is_empty());
 }
 
+#[test]
+fn test_endgame_shadow_waits_for_stall_grace_and_resets_on_progress() {
+    let min_block = 64 * 1024;
+    let grace = mdm_engine::planner::DEFAULT_ENDGAME_STALL_GRACE_MS;
+    let mut p = SegmentPlanner::with_min_block(min_block, 2, min_block);
+    let lease = p.next_unassigned_segment("w-0").unwrap();
+    assert_eq!(lease.segment_id, 0);
+
+    // Entering endgame for the first time records eligibility timestamp without spawning shadow.
+    assert!(p.try_acquire_endgame_shadow("shadow-1".to_string(), min_block, 100, grace).is_none());
+    assert!(p.try_acquire_endgame_shadow("shadow-1".to_string(), min_block, 100 + grace - 1, grace).is_none());
+
+    // Progress resets both eligibility and last-progress clocks.
+    p.commit_progress_by_worker("w-0", 0, lease.generation, 16 * 1024).unwrap();
+    p.note_segment_progress(0, 100 + grace - 1);
+    assert!(p.try_acquire_endgame_shadow("shadow-1".to_string(), min_block, 100 + grace, grace).is_none());
+    assert!(p.try_acquire_endgame_shadow("shadow-1".to_string(), min_block, 100 + 2 * grace - 2, grace).is_none());
+
+    // Once stalled for at least `grace`, shadow lease is granted.
+    let shadow = p.try_acquire_endgame_shadow("shadow-1".to_string(), min_block, 100 + 2 * grace, grace);
+    assert!(shadow.is_some());
+    assert_eq!(shadow.unwrap().endgame_shadow_worker.as_deref(), Some("shadow-1"));
+}
+
 // ---------- TEST-03A: checkpoint crash recovery ----------
 
 static CKPT_SEQ: AtomicU64 = AtomicU64::new(0);

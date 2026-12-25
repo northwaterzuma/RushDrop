@@ -123,6 +123,7 @@ mod win_tray {
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
         fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcessId() -> u32;
     }
 
     #[allow(clashing_extern_declarations)]
@@ -193,6 +194,17 @@ mod win_tray {
             lpfn: Option<unsafe extern "system" fn(Handle, isize) -> Bool>,
             l_param: isize,
         ) -> Bool;
+        fn EnumWindows(
+            lpfn: Option<unsafe extern "system" fn(Handle, isize) -> Bool>,
+            l_param: isize,
+        ) -> Bool;
+        fn GetWindowThreadProcessId(h_wnd: Handle, lpdw_process_id: *mut u32) -> u32;
+        fn GetForegroundWindow() -> Handle;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: Bool) -> Bool;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> Bool;
+        fn BringWindowToTop(h_wnd: Handle) -> Bool;
+        fn SetActiveWindow(h_wnd: Handle) -> Handle;
+        fn SwitchToThisWindow(h_wnd: Handle, f_alt_tab: Bool);
         fn GetWindowTextW(h_wnd: Handle, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn ShowWindow(h_wnd: Handle, n_cmd_show: i32) -> Bool;
         fn IsIconic(h_wnd: Handle) -> Bool;
@@ -538,11 +550,21 @@ mod win_tray {
 
     struct EnumSearch {
         expected: String,
+        target_pid: u32,
         found_hwnd: usize,
     }
 
     unsafe extern "system" fn enum_thread_wnd_cb(hwnd: Handle, l_param: isize) -> Bool {
         let search = unsafe { &mut *(l_param as *mut EnumSearch) };
+        if search.target_pid != 0 {
+            let mut pid: u32 = 0;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            if pid != search.target_pid {
+                return 1;
+            }
+        }
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len > 0 {
@@ -558,6 +580,7 @@ mod win_tray {
     pub fn find_current_thread_window_by_title(expected_title: &str) -> usize {
         let mut search = EnumSearch {
             expected: expected_title.to_string(),
+            target_pid: 0,
             found_hwnd: 0,
         };
         unsafe {
@@ -571,6 +594,18 @@ mod win_tray {
         search.found_hwnd
     }
 
+    pub fn find_process_window_by_title(expected_title: &str) -> usize {
+        let mut search = EnumSearch {
+            expected: expected_title.to_string(),
+            target_pid: unsafe { GetCurrentProcessId() },
+            found_hwnd: 0,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_thread_wnd_cb), (&raw mut search) as isize);
+        }
+        search.found_hwnd
+    }
+
     pub fn native_show_and_focus_window(hwnd_raw: usize) {
         if hwnd_raw == 0 {
             return;
@@ -578,12 +613,29 @@ mod win_tray {
         let hwnd = hwnd_raw as Handle;
         const SW_SHOW: i32 = 5;
         const SW_RESTORE: i32 = 9;
+        const ASFW_ANY: u32 = 0xFFFF_FFFF;
         const HWND_TOPMOST: Handle = (-1isize) as Handle;
         const HWND_NOTOPMOST: Handle = (-2isize) as Handle;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOMOVE: u32 = 0x0002;
         const SWP_SHOWWINDOW: u32 = 0x0040;
         unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let fg_hwnd = GetForegroundWindow();
+            let mut fg_pid: u32 = 0;
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, &mut fg_pid)
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let mut target_pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid);
+
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_tgt =
+                target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
             let _ = ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -597,6 +649,9 @@ mod win_tray {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_NOTOPMOST,
@@ -606,7 +661,14 @@ mod win_tray {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
-            let _ = SetForegroundWindow(hwnd);
+            SwitchToThisWindow(hwnd, 1);
+
+            if attached_tgt {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
     }
 
@@ -674,6 +736,10 @@ mod win_tray {
         0
     }
 
+    pub fn find_process_window_by_title(_expected_title: &str) -> usize {
+        0
+    }
+
     pub fn native_show_and_focus_window(_hwnd_raw: usize) {}
 
     pub fn native_hide_window(_hwnd_raw: usize) {}
@@ -682,8 +748,9 @@ mod win_tray {
 }
 
 pub use win_tray::{
-    SystemTrayHandle, find_current_thread_window_by_title, native_hide_window,
-    native_post_close_window, native_show_and_focus_window, notify_icon_struct_size,
+    SystemTrayHandle, find_current_thread_window_by_title, find_process_window_by_title,
+    native_hide_window, native_post_close_window, native_show_and_focus_window,
+    notify_icon_struct_size,
 };
 
 /// Helper reserving an unused channel signature check if needed on non-Windows targets.

@@ -101,7 +101,12 @@ impl NativeHostSession {
         })
     }
 
-    fn ensure_core_running(data_dir: &Path, log_dir: Option<&Path>, gui_mode: bool) -> bool {
+    fn ensure_core_running(
+        data_dir: &Path,
+        log_dir: Option<&Path>,
+        gui_mode: bool,
+        start_minimized: bool,
+    ) -> bool {
         let Ok(cur_exe) = std::env::current_exe() else {
             return false;
         };
@@ -120,6 +125,8 @@ impl NativeHostSession {
         let mut cmd = std::process::Command::new(&core_exe);
         if !gui_mode {
             cmd.arg("--headless");
+        } else if start_minimized {
+            cmd.arg("--start-minimized");
         }
         cmd.arg("--data-dir").arg(data_dir);
         if let Some(ld) = log_dir {
@@ -143,11 +150,47 @@ impl NativeHostSession {
         false
     }
 
+    fn try_replace_idle_headless_with_gui(&self, timeout_ms: u64) -> Result<(), String> {
+        let Some(ref data_dir) = self.core_data_dir else {
+            return Err("Core IPC forwarding is not configured".to_string());
+        };
+        let mut session = self.ipc_session.lock().unwrap_or_else(|e| e.into_inner());
+        let status = session
+            .send_request(data_dir, "daemon.status", serde_json::json!({}), timeout_ms)
+            .map_err(|e| format!("{:?}", e))?;
+        let active_tasks = status
+            .data
+            .as_ref()
+            .and_then(|d| d.get("active_tasks"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if active_tasks > 0 {
+            return Err(format!(
+                "RushDrop 后台无头服务正在执行 {} 个活跃下载，请先手动打开 RushDrop 主窗口",
+                active_tasks
+            ));
+        }
+        let _ = session.send_request(data_dir, "daemon.stop", serde_json::json!({}), 2000);
+        session.reset();
+        drop(session);
+
+        let ep = data_dir.join("control.endpoint.json");
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while ep.is_file() && std::time::Instant::now() < stop_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !Self::ensure_core_running(data_dir, self.core_log_dir.as_deref(), true, false) {
+            return Err("未能启动 RushDrop GUI 窗口，请确认 rushdrop.exe 位于同目录".to_string());
+        }
+        Ok(())
+    }
+
     fn send_core_ipc(
         &self,
         cmd: &str,
         args: serde_json::Value,
         gui_mode_on_autostart: bool,
+        start_minimized_on_autostart: bool,
         timeout_ms: u64,
     ) -> Result<serde_json::Value, String> {
         let Some(ref data_dir) = self.core_data_dir else {
@@ -165,10 +208,11 @@ impl NativeHostSession {
                         data_dir,
                         self.core_log_dir.as_deref(),
                         gui_mode_on_autostart,
+                        start_minimized_on_autostart,
                     )
                 {
                     session
-                        .send_request(data_dir, cmd, args, timeout_ms)
+                        .send_request(data_dir, cmd, args.clone(), timeout_ms)
                         .map_err(|e| format!("{:?}", e))?
                 } else {
                     return Err(format!("{:?}", err));
@@ -176,15 +220,34 @@ impl NativeHostSession {
             }
         };
         if resp.ok {
-            Ok(resp.data.unwrap_or_else(|| serde_json::json!({})))
-        } else {
-            let msg = resp
+            return Ok(resp.data.unwrap_or_else(|| serde_json::json!({})));
+        }
+        let msg = resp
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| "Core IPC request rejected".to_string());
+        if cmd == "ui.prompt_download"
+            && gui_mode_on_autostart
+            && msg.contains("HEADLESS_NO_GUI")
+            && Self::should_autostart_core()
+        {
+            drop(session);
+            self.try_replace_idle_headless_with_gui(timeout_ms)?;
+            let mut retry_session = self.ipc_session.lock().unwrap_or_else(|e| e.into_inner());
+            let retry_resp = retry_session
+                .send_request(data_dir, cmd, args, timeout_ms)
+                .map_err(|e| format!("{:?}", e))?;
+            if retry_resp.ok {
+                return Ok(retry_resp.data.unwrap_or_else(|| serde_json::json!({})));
+            }
+            return Err(retry_resp
                 .error
                 .as_ref()
                 .map(|e| e.message.clone())
-                .unwrap_or_else(|| "Core IPC request rejected".to_string());
-            Err(msg)
+                .unwrap_or_else(|| "Core IPC request rejected after GUI launch".to_string()));
         }
+        Err(msg)
     }
 
     fn forward_task_to_core(
@@ -259,7 +322,7 @@ impl NativeHostSession {
         } else {
             "task.add"
         };
-        self.send_core_ipc(ipc_cmd, serde_json::Value::Object(args), prompt_dialog, 5000)
+        self.send_core_ipc(ipc_cmd, serde_json::Value::Object(args), prompt_dialog, false, 5000)
     }
 
     fn maybe_attach_core_forward(
@@ -554,10 +617,12 @@ impl NativeHostSession {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                // Spawn minimized GUI (not --headless) so subsequent floating-bar clicks can immediately pop DownloadInfo.
                 match self.send_core_ipc(
                     "media.formats",
                     serde_json::json!({ "url": url, "referer": referer }),
-                    false,
+                    true,
+                    true,
                     28_000,
                 ) {
                     Ok(data) => BrowserBridgeResponse {
@@ -601,6 +666,7 @@ impl NativeHostSession {
                         "domain": domain,
                         "netscape_content": content,
                     }),
+                    false,
                     false,
                     5_000,
                 ) {

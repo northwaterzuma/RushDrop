@@ -382,6 +382,9 @@ struct PlannerRuntime {
     resumed_from_bytes: u64,
     started_at: Instant,
     last_progress_emit: Instant,
+    speed_window_at: Instant,
+    speed_window_bytes: u64,
+    last_speed_bps: u64,
 }
 
 fn sanitize_task_token(task_id: &str) -> String {
@@ -409,11 +412,25 @@ pub(crate) fn build_http_client(
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
 ) -> Result<reqwest::Client, ErrorDetail> {
+    build_http_client_with_proto(network_mode, proxy_url, connect_timeout, total_timeout, false)
+}
+
+fn build_http_client_with_proto(
+    network_mode: &str,
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    total_timeout: Option<Duration>,
+    force_http1: bool,
+) -> Result<reqwest::Client, ErrorDetail> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .tcp_nodelay(true)
         .pool_max_idle_per_host(32)
         .connect_timeout(connect_timeout);
+    if force_http1 {
+        // Force distinct TCP connections for parallel Range segments instead of multiplexing onto one HTTP/2 stream window.
+        builder = builder.http1_only();
+    }
 
     if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);
@@ -506,7 +523,13 @@ pub(crate) fn pooled_http_client(
     {
         return Ok(existing.clone());
     }
-    let fresh = build_http_client(&mode, proxy_key.as_deref(), Duration::from_secs(20), None)?;
+    let fresh = build_http_client_with_proto(
+        &mode,
+        proxy_key.as_deref(),
+        Duration::from_secs(20),
+        None,
+        true,
+    )?;
     if let Ok(mut guard) = map.lock() {
         if guard.len() >= 16 {
             guard.clear();
@@ -633,7 +656,10 @@ fn commit_flushed_progress(
     flushed: FlushedOffset,
 ) -> Result<(), ErrorDetail> {
     rt.planner
-        .commit_progress_by_worker(worker_id, segment_id, seg_gen, flushed.0)
+        .commit_progress_by_worker(worker_id, segment_id, seg_gen, flushed.0)?;
+    let elapsed_ms = rt.started_at.elapsed().as_millis() as u64;
+    rt.planner.note_segment_progress(segment_id, elapsed_ms);
+    Ok(())
 }
 
 /// Probes network/proxy reachability against `target_url` with credential redaction and zero silent fallback.
@@ -1323,7 +1349,7 @@ async fn run_segment_worker<P, F>(
     worker_id: String,
     preassigned_lease: Option<crate::planner::SegmentLease>,
     client: reqwest::Client,
-    part_file: Arc<File>,
+    part_path: PathBuf,
     effective_url: String,
     forward_creds: bool,
     url_creds: Option<(String, String)>,
@@ -1507,8 +1533,19 @@ where
             }
         };
 
-        let effective_buf_limit =
-            SEGMENT_WRITE_BUFFER_BYTES.min((config.checkpoint_interval_bytes as usize).max(16 * 1024));
+        let part_file = OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to open part file for segment write: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+
+        let effective_buf_limit = SEGMENT_WRITE_BUFFER_BYTES
+            .min((config.checkpoint_interval_bytes as usize).max(16 * 1024))
+            .min(((config.min_block_bytes / 2) as usize).max(16 * 1024));
         let mut write_buf = SegmentWriteBuffer::new(
             req_start,
             effective_buf_limit.min(target_end.saturating_sub(req_start).max(16 * 1024) as usize),
@@ -1593,9 +1630,23 @@ where
                 let now = Instant::now();
                 if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
                     rt.last_progress_emit = now;
-                    let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
-                    let delta = committed.saturating_sub(rt.resumed_from_bytes);
-                    let speed_bps = ((delta as f64) / elapsed) as u64;
+                    let win_dt = now.duration_since(rt.speed_window_at).as_secs_f64();
+                    let speed_bps = if win_dt >= 0.25 {
+                        let win_bytes = committed.saturating_sub(rt.speed_window_bytes);
+                        let bps = ((win_bytes as f64) / win_dt) as u64;
+                        if win_dt >= 1.5 {
+                            rt.speed_window_at = now;
+                            rt.speed_window_bytes = committed;
+                        }
+                        rt.last_speed_bps = bps;
+                        bps
+                    } else if rt.last_speed_bps > 0 {
+                        rt.last_speed_bps
+                    } else {
+                        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+                        let delta = committed.saturating_sub(rt.resumed_from_bytes);
+                        ((delta as f64) / elapsed) as u64
+                    };
                     emit_progress = Some(TransferProgress {
                         bytes_received: committed,
                         total_bytes: rt.validator.total_bytes,
@@ -1764,7 +1815,7 @@ async fn run_endgame_shadow_worker<P, F>(
     shadow_worker_id: String,
     lease: crate::planner::SegmentLease,
     client: reqwest::Client,
-    part_file: Arc<File>,
+    part_path: PathBuf,
     effective_url: String,
     forward_creds: bool,
     url_creds: Option<(String, String)>,
@@ -1921,6 +1972,15 @@ where
         }
         let tail_start = (committed - req_start) as usize;
         let tail = &buf[tail_start..];
+        let part_file = OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to open part file for endgame commit: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
         write_all_at_offset(&part_file, committed, tail)?;
 
         let new_gen = rt.planner.next_generation;
@@ -1933,9 +1993,18 @@ where
         seg.slow_since_elapsed_ms = None;
 
         let committed_total = rt.planner.total_committed_bytes();
-        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
-        let delta = committed_total.saturating_sub(rt.resumed_from_bytes);
-        let speed_bps = ((delta as f64) / elapsed) as u64;
+        let now = Instant::now();
+        let win_dt = now.duration_since(rt.speed_window_at).as_secs_f64();
+        let speed_bps = if win_dt >= 0.25 {
+            let win_bytes = committed_total.saturating_sub(rt.speed_window_bytes);
+            let bps = ((win_bytes as f64) / win_dt) as u64;
+            rt.last_speed_bps = bps;
+            bps
+        } else {
+            let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+            let delta = committed_total.saturating_sub(rt.resumed_from_bytes);
+            ((delta as f64) / elapsed) as u64
+        };
         Some(TransferProgress {
             bytes_received: committed_total,
             total_bytes: rt.validator.total_bytes,
@@ -2335,6 +2404,9 @@ where
         resumed_from_bytes,
         started_at: now_init,
         last_progress_emit: now_init,
+        speed_window_at: now_init,
+        speed_window_bytes: resumed_from_bytes,
+        last_speed_bps: 0,
     }));
 
     let mut join_set = JoinSet::new();
@@ -2345,7 +2417,7 @@ where
                          wid: String,
                          preassigned: Option<crate::planner::SegmentLease>| {
         let c = client.clone();
-        let pf = Arc::clone(&shared_part_file);
+        let pp = part_path.clone();
         let eff = probe.effective_url.clone();
         let cfg = config.clone();
         let lim = limiter.clone();
@@ -2360,7 +2432,7 @@ where
                 wid,
                 preassigned,
                 c,
-                pf,
+                pp,
                 eff,
                 probe.forward_credentials,
                 uc,
@@ -2469,13 +2541,18 @@ where
                     }
                     let swid = format!("shadow-{}", *seq);
                     rt.planner
-                        .try_acquire_endgame_shadow(swid.clone(), config.min_block_bytes)
+                        .try_acquire_endgame_shadow(
+                            swid.clone(),
+                            config.min_block_bytes,
+                            elapsed_ms,
+                            crate::planner::DEFAULT_ENDGAME_STALL_GRACE_MS,
+                        )
                         .map(|l| (swid, l))
                 };
                 if let Some((swid, lease)) = shadow_opt {
                     *seq += 1;
                     let c = client.clone();
-                    let pf = Arc::clone(&shared_part_file);
+                    let pp = part_path.clone();
                     let eff = probe.effective_url.clone();
                     let cfg = config.clone();
                     let lim = limiter.clone();
@@ -2490,7 +2567,7 @@ where
                             swid,
                             lease,
                             c,
-                            pf,
+                            pp,
                             eff,
                             probe.forward_credentials,
                             uc,

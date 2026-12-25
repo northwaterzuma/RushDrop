@@ -6,6 +6,7 @@ pub const DEFAULT_MAX_CONNECTIONS: u8 = 8;
 pub const HARD_MAX_CONNECTIONS: u8 = 32;
 pub const MIN_RESCUE_EVICT_BYTES: u64 = 256 * 1024; // 256 KiB
 pub const MIN_RESCUE_MEDIAN_BPS: u64 = 65_536; // 64 KiB/s
+pub const DEFAULT_ENDGAME_STALL_GRACE_MS: u64 = 200;
 
 fn default_min_block_bytes() -> u64 {
     MIN_WORK_BLOCK_BYTES
@@ -45,6 +46,10 @@ pub struct SegmentLease {
     pub last_speed_sample_ms: u64,
     #[serde(skip)]
     pub endgame_shadow_worker: Option<String>,
+    #[serde(skip)]
+    pub last_progress_elapsed_ms: u64,
+    #[serde(skip)]
+    pub endgame_eligible_since_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +96,8 @@ impl SegmentPlanner {
                 last_speed_sample_offset: cursor,
                 last_speed_sample_ms: 0,
                 endgame_shadow_worker: None,
+                last_progress_elapsed_ms: 0,
+                endgame_eligible_since_ms: None,
             });
             cursor = end;
         }
@@ -179,6 +186,8 @@ impl SegmentPlanner {
                 last_speed_sample_offset: iv.end,
                 last_speed_sample_ms: 0,
                 endgame_shadow_worker: None,
+                last_progress_elapsed_ms: 0,
+                endgame_eligible_since_ms: None,
             });
         }
 
@@ -207,6 +216,8 @@ impl SegmentPlanner {
                     last_speed_sample_offset: pos,
                     last_speed_sample_ms: 0,
                     endgame_shadow_worker: None,
+                    last_progress_elapsed_ms: 0,
+                    endgame_eligible_since_ms: None,
                 });
                 pos = end;
             }
@@ -250,11 +261,15 @@ impl SegmentPlanner {
                 retry_after_ms: None,
             });
         }
+        if new_offset > seg.committed_offset {
+            seg.endgame_eligible_since_ms = None;
+        }
         seg.committed_offset = new_offset;
         if seg.committed_offset == seg.end {
             seg.active_worker = None;
             seg.slow_since_elapsed_ms = None;
             seg.endgame_shadow_worker = None;
+            seg.endgame_eligible_since_ms = None;
         }
         Ok(())
     }
@@ -342,7 +357,16 @@ impl SegmentPlanner {
             if seg.active_worker.as_deref() == Some(worker_id) {
                 seg.active_worker = None;
                 seg.slow_since_elapsed_ms = None;
+                seg.endgame_eligible_since_ms = None;
             }
+        }
+    }
+
+    /// Records a committed-offset progress timestamp so endgame shadow waits for real stalls.
+    pub fn note_segment_progress(&mut self, segment_id: u32, now_elapsed_ms: u64) {
+        if let Some(seg) = self.segments.iter_mut().find(|s| s.segment_id == segment_id) {
+            seg.last_progress_elapsed_ms = now_elapsed_ms;
+            seg.endgame_eligible_since_ms = None;
         }
     }
 
@@ -425,6 +449,8 @@ impl SegmentPlanner {
             last_speed_sample_offset: mid,
             last_speed_sample_ms: 0,
             endgame_shadow_worker: None,
+            last_progress_elapsed_ms: 0,
+            endgame_eligible_since_ms: None,
         };
         self.segments.push(new_lease.clone());
         Some(new_lease)
@@ -503,6 +529,8 @@ impl SegmentPlanner {
                 last_speed_sample_offset: mid,
                 last_speed_sample_ms: now_elapsed_ms,
                 endgame_shadow_worker: None,
+                last_progress_elapsed_ms: 0,
+                endgame_eligible_since_ms: None,
             };
             self.segments.push(new_lease.clone());
             Some(new_lease)
@@ -517,16 +545,19 @@ impl SegmentPlanner {
             seg.last_speed_sample_offset = seg.committed_offset;
             seg.last_speed_sample_ms = now_elapsed_ms;
             seg.endgame_shadow_worker = None;
+            seg.endgame_eligible_since_ms = None;
             Some(seg.clone())
         }
     }
 
-    /// Acquires a single endgame shadow lease when only 1 incomplete segment remains and its
-    /// remaining tail is `<= min_block`.
+    /// Acquires a single endgame shadow lease when only 1 incomplete segment remains, its
+    /// remaining tail is `<= min_block`, and the active worker has made no progress for `stall_grace_ms`.
     pub fn try_acquire_endgame_shadow(
         &mut self,
         shadow_worker_id: String,
         min_block: u64,
+        now_elapsed_ms: u64,
+        stall_grace_ms: u64,
     ) -> Option<SegmentLease> {
         let mut incomplete_idx = None;
         for (i, seg) in self.segments.iter().enumerate() {
@@ -544,6 +575,13 @@ impl SegmentPlanner {
             || rem > min_block
             || seg.active_worker.is_none()
             || seg.endgame_shadow_worker.is_some()
+        {
+            seg.endgame_eligible_since_ms = None;
+            return None;
+        }
+        let since = *seg.endgame_eligible_since_ms.get_or_insert(now_elapsed_ms);
+        if now_elapsed_ms.saturating_sub(since) < stall_grace_ms
+            || now_elapsed_ms.saturating_sub(seg.last_progress_elapsed_ms) < stall_grace_ms
         {
             return None;
         }
@@ -620,6 +658,8 @@ impl SegmentPlanner {
             last_speed_sample_offset: mid,
             last_speed_sample_ms: 0,
             endgame_shadow_worker: None,
+            last_progress_elapsed_ms: 0,
+            endgame_eligible_since_ms: None,
         };
         self.segments.push(new_lease.clone());
         Some(new_lease)

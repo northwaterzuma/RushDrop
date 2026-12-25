@@ -122,6 +122,8 @@
 
   const trackedCandidates = new Set();
   const visibleCandidates = new Set();
+  const videoPlayMeta = new WeakMap(); // Element -> { playStartedAt }
+  let lastPlayedVideoEl = null;
   let rafPending = false;
   let viewportListenersBound = false;
 
@@ -204,6 +206,10 @@
         postPageUrl: meta ? meta.postPageUrl : null,
         pageUrl: location.href,
         title: document.title || "",
+        multiVideoPage: Boolean(meta && meta.multiVideoPage),
+        clickedVideoIsPlaying: Boolean(meta && meta.clickedVideoIsPlaying),
+        anotherVideoIsPlaying: Boolean(meta && meta.anotherVideoIsPlaying),
+        videoPlayStartedAt: (meta && meta.videoPlayStartedAt) || null,
         promptDialog: true,
         maxHeight: qualityOpt ? qualityOpt.maxHeight : null,
         formatId: qualityOpt ? qualityOpt.formatId : null,
@@ -273,6 +279,11 @@
       color: "#1a202c",
       pointerEvents: "auto"
     });
+    const stopHostPropagation = (ev) => {
+      ev.stopPropagation();
+    };
+    menuEl.addEventListener("pointerdown", stopHostPropagation);
+    menuEl.addEventListener("mousedown", stopHostPropagation);
     (document.documentElement || document.body).appendChild(menuEl);
     return menuEl;
   }
@@ -311,8 +322,9 @@
     Object.assign(sep.style, { height: "1px", background: "#edf2f7", margin: "3px 0" });
     menu.appendChild(sep);
 
-    const targetPage = meta.videoPageUrl || meta.srcUrl || location.href;
+    const targetPage = meta.cacheKey || null;
     const list =
+      targetPage &&
       cachedFormatsUrl === targetPage &&
       Array.isArray(cachedFormats) &&
       cachedFormats.length > 0
@@ -387,11 +399,15 @@
   }
 
   function openMenuWithProbe(record, meta) {
-    const targetPage = meta.videoPageUrl || meta.srcUrl || location.href;
+    // On multi-video pages without an exclusive link or non-blob URL, never share format cache under `location.href`.
+    const targetPage = meta.cacheKey || null;
     activeBarRecord = record;
     menuOpen = true;
     const hasFreshFormats =
-      cachedFormatsUrl === targetPage && Array.isArray(cachedFormats) && cachedFormats.length > 0;
+      Boolean(targetPage) &&
+      cachedFormatsUrl === targetPage &&
+      Array.isArray(cachedFormats) &&
+      cachedFormats.length > 0;
     probeStatusText = hasFreshFormats
       ? `已获取 ${cachedFormats.length} 档真实清晰度（点击即可下载）`
       : "正在探测可用分辨率（下方预设可直接点选）...";
@@ -408,7 +424,11 @@
         type: "rushdrop.probe_formats",
         pageUrl: location.href,
         videoPageUrl: meta.videoPageUrl || null,
-        srcUrl: meta.srcUrl && !meta.srcUrl.startsWith("blob:") ? meta.srcUrl : null
+        srcUrl: meta.srcUrl && !meta.srcUrl.startsWith("blob:") ? meta.srcUrl : null,
+        multiVideoPage: Boolean(meta.multiVideoPage),
+        clickedVideoIsPlaying: Boolean(meta.clickedVideoIsPlaying),
+        anotherVideoIsPlaying: Boolean(meta.anotherVideoIsPlaying),
+        videoPlayStartedAt: meta.videoPlayStartedAt || null
       },
       (res) => {
         if (chrome.runtime.lastError) {
@@ -421,8 +441,10 @@
         }
         if (mySeq !== probeSeq) return;
         if (res && res.ok && Array.isArray(res.formats) && res.formats.length > 0) {
-          cachedFormatsUrl = targetPage;
-          cachedFormats = res.formats;
+          if (targetPage) {
+            cachedFormatsUrl = targetPage;
+            cachedFormats = res.formats;
+          }
           probeStatusText = `已获取 ${res.formats.length} 档真实清晰度`;
         } else {
           probeStatusText = res && res.error
@@ -540,6 +562,11 @@
     };
     attachHoverListeners(targetEl, rec);
 
+    const stopHostPropagation = (ev) => {
+      ev.stopPropagation();
+    };
+    closeBtn.addEventListener("pointerdown", stopHostPropagation);
+    closeBtn.addEventListener("mousedown", stopHostPropagation);
     closeBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -547,6 +574,8 @@
       removeBarRecord(targetEl);
     });
 
+    dlBtn.addEventListener("pointerdown", stopHostPropagation);
+    dlBtn.addEventListener("mousedown", stopHostPropagation);
     dlBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -651,10 +680,110 @@
     );
   }
 
+  function isWeiboPostLink(href) {
+    return /^https?:\/\/(?:www\.)?weibo\.com\/(?:\d+\/[A-Za-z0-9]{6,}|detail\/\d+)/i.test(href || "");
+  }
+
+  function isDirectHttpVideoUrl(url) {
+    return Boolean(
+      url &&
+      typeof url === "string" &&
+      (url.startsWith("http://") || url.startsWith("https://"))
+    );
+  }
+
+  function countDistinctMediaElements(container) {
+    if (!container || !container.querySelectorAll) return 0;
+    const raw = Array.from(container.querySelectorAll(CANDIDATE_SELECTORS));
+    const unique = new Set();
+    for (const el of raw) {
+      if (el.tagName === "VIDEO") {
+        unique.add(el);
+      } else if (el.querySelector && el.querySelector("video")) {
+        // Count the inner <video> once instead of double-counting wrapper + video.
+        continue;
+      } else {
+        unique.add(el);
+      }
+    }
+    const filtered = [];
+    for (const el of unique) {
+      let containedByOther = false;
+      for (const other of unique) {
+        if (other !== el && other.contains && other.contains(el)) {
+          containedByOther = true;
+          break;
+        }
+      }
+      if (!containedByOther) filtered.push(el);
+    }
+    return filtered.length;
+  }
+
+  function pickClosestAnchorForRect(targetRect, anchors, siblingRects) {
+    if (!targetRect || !Array.isArray(anchors) || anchors.length === 0) return null;
+    const cx = targetRect.left + targetRect.width / 2;
+    const cy = targetRect.top + targetRect.height / 2;
+    let bestAnchor = null;
+    let bestScore = Infinity;
+
+    for (const a of anchors) {
+      if (!a || !a.getBoundingClientRect) continue;
+      const ar = a.getBoundingClientRect();
+      if (ar.width === 0 && ar.height === 0) continue;
+      const acx = ar.left + ar.width / 2;
+      const acy = ar.top + ar.height / 2;
+
+      const overlaps =
+        ar.left < targetRect.right &&
+        ar.right > targetRect.left &&
+        ar.top < targetRect.bottom &&
+        ar.bottom > targetRect.top;
+      const horizontalOverlap =
+        Math.min(ar.right, targetRect.right) - Math.max(ar.left, targetRect.left);
+      const alignedColumn =
+        horizontalOverlap > 0 || Math.abs(acx - cx) <= Math.max(targetRect.width * 0.65, 60);
+      if (!overlaps && !alignedColumn) {
+        continue;
+      }
+
+      const distToTarget = Math.hypot(acx - cx, acy - cy);
+      // Ensure this anchor isn't strictly closer to a sibling video in the same row/column.
+      let closerToSibling = false;
+      for (const sr of siblingRects) {
+        const scx = sr.left + sr.width / 2;
+        const scy = sr.top + sr.height / 2;
+        const distToSibling = Math.hypot(acx - scx, acy - scy);
+        if (distToSibling + 12 < distToTarget) {
+          closerToSibling = true;
+          break;
+        }
+      }
+      if (closerToSibling) continue;
+
+      const verticalPenalty = ar.top >= targetRect.bottom - 8 ? ar.top - targetRect.bottom : Math.abs(acy - cy) + 80;
+      const score = overlaps ? distToTarget * 0.5 : distToTarget + verticalPenalty * 0.25;
+      if (score < bestScore) {
+        bestScore = score;
+        bestAnchor = a;
+      }
+    }
+    return bestAnchor;
+  }
+
   function extractVideoMetadata(targetEl) {
     let srcUrl = null;
     let videoPageUrl = null;
     let postPageUrl = null;
+    let clickedVideoIsPlaying = false;
+    let anotherVideoIsPlaying = false;
+    let videoPlayStartedAt = null;
+    const allVideos =
+      typeof document !== "undefined" && document.querySelectorAll
+        ? Array.from(document.querySelectorAll("video, bwp-video"))
+        : [];
+    const multiVideoPage = allVideos.length > 1;
+
     if (targetEl) {
       const videoEl =
         targetEl.tagName === "VIDEO"
@@ -663,29 +792,109 @@
       if (videoEl) {
         const sourceEl = videoEl.querySelector && videoEl.querySelector("source[src]");
         srcUrl = videoEl.currentSrc || videoEl.src || (sourceEl && sourceEl.src) || null;
+        clickedVideoIsPlaying = Boolean(
+          !videoEl.paused && !videoEl.ended && Number(videoEl.currentTime || 0) > 0
+        );
+        const meta = videoPlayMeta.get(videoEl) || videoPlayMeta.get(targetEl) || null;
+        videoPlayStartedAt = meta ? meta.playStartedAt : null;
+      } else {
+        const meta = videoPlayMeta.get(targetEl) || null;
+        videoPlayStartedAt = meta ? meta.playStartedAt : null;
       }
-      const card =
-        targetEl.closest(
-          'article, [role="article"], [data-pagelet*="FeedUnit"], [aria-posinset], [data-ad-rendering-role], [class*="Feed_body"], [class*="wbpro-feed"], [class*="Feed"], [class*="card"]'
-        ) || targetEl.parentElement;
-      if (card && card.querySelectorAll) {
-        const anchors = card.querySelectorAll("a[href]");
-        for (const a of anchors) {
-          const href = a.href || "";
-          if (isKnownVideoLink(href)) {
-            videoPageUrl = href;
+
+      for (const other of allVideos) {
+        if (other === targetEl || other === videoEl) continue;
+        if (other.tagName === "VIDEO" && !other.paused && !other.ended && Number(other.currentTime || 0) > 0) {
+          anotherVideoIsPlaying = true;
+          break;
+        }
+        if (lastPlayedVideoEl && lastPlayedVideoEl === other) {
+          anotherVideoIsPlaying = true;
+        }
+      }
+
+      // 1. Direct wrapping video anchor takes highest priority.
+      const directAnchor = targetEl.closest && targetEl.closest("a[href]");
+      if (directAnchor && directAnchor.href) {
+        if (isKnownVideoLink(directAnchor.href)) {
+          videoPageUrl = directAnchor.href;
+        } else if (isWeiboPostLink(directAnchor.href)) {
+          postPageUrl = directAnchor.href;
+        }
+      }
+
+      // 2. Single-Video Exclusive Scope Invariant:
+      // Walk up ancestors strictly stopping BEFORE any container holding >1 distinct video/player.
+      let sharedMultiContainer = null;
+      if (!videoPageUrl) {
+        let cur = targetEl.parentElement;
+        let steps = 0;
+        const body = typeof document !== "undefined" ? document.body : null;
+        while (cur && cur !== body && cur.tagName !== "HTML" && steps < 10) {
+          const mediaCount = countDistinctMediaElements(cur);
+          if (mediaCount > 1) {
+            sharedMultiContainer = cur;
             break;
           }
-          if (
-            !postPageUrl &&
-            /^https?:\/\/(?:www\.)?weibo\.com\/(?:\d+\/[A-Za-z0-9]{6,}|detail\/\d+)/i.test(href)
-          ) {
-            postPageUrl = href;
+          if (cur.querySelectorAll) {
+            const anchors = cur.querySelectorAll("a[href]");
+            for (const a of anchors) {
+              const href = a.href || "";
+              if (isKnownVideoLink(href)) {
+                videoPageUrl = href;
+                break;
+              }
+              if (!postPageUrl && isWeiboPostLink(href)) {
+                postPageUrl = href;
+              }
+            }
+          }
+          if (videoPageUrl) break;
+          cur = cur.parentElement;
+          steps += 1;
+        }
+      }
+
+      // 3. Flat DOM fallback (multiple sibling videos directly under one container with no per-video wrapper):
+      // Match strictly by geometric proximity so a side-by-side grid never steals video #1's link.
+      if (!videoPageUrl && sharedMultiContainer && targetEl.getBoundingClientRect && sharedMultiContainer.querySelectorAll) {
+        const targetRect = targetEl.getBoundingClientRect();
+        const siblingRects = Array.from(sharedMultiContainer.querySelectorAll("video, bwp-video"))
+          .filter((el) => el !== targetEl && el !== videoEl && el.getBoundingClientRect)
+          .map((el) => el.getBoundingClientRect());
+        const videoAnchors = Array.from(sharedMultiContainer.querySelectorAll("a[href]")).filter((a) =>
+          isKnownVideoLink(a.href)
+        );
+        const nearestVideo = pickClosestAnchorForRect(targetRect, videoAnchors, siblingRects);
+        if (nearestVideo && nearestVideo.href) {
+          videoPageUrl = nearestVideo.href;
+        } else if (!postPageUrl) {
+          const postAnchors = Array.from(sharedMultiContainer.querySelectorAll("a[href]")).filter((a) =>
+            isWeiboPostLink(a.href)
+          );
+          const nearestPost = pickClosestAnchorForRect(targetRect, postAnchors, siblingRects);
+          if (nearestPost && nearestPost.href) {
+            postPageUrl = nearestPost.href;
           }
         }
       }
     }
-    return { srcUrl, videoPageUrl, postPageUrl };
+
+    const cacheKey =
+      videoPageUrl ||
+      (isDirectHttpVideoUrl(srcUrl) ? srcUrl : null) ||
+      (!multiVideoPage ? location.href : null);
+
+    return {
+      srcUrl,
+      videoPageUrl,
+      postPageUrl,
+      multiVideoPage,
+      clickedVideoIsPlaying,
+      anotherVideoIsPlaying,
+      videoPlayStartedAt,
+      cacheKey
+    };
   }
 
   function isValidCandidateRect(v, vw, vh) {
@@ -834,6 +1043,10 @@
     const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
     for (const node of path) {
       if (node && node.nodeType === 1 && (node.tagName === "VIDEO" || node.tagName === "BWP-VIDEO")) {
+        if (ev.type === "play" || ev.type === "playing") {
+          videoPlayMeta.set(node, { playStartedAt: Date.now() });
+          lastPlayedVideoEl = node;
+        }
         registerCandidateElement(node);
         visibleCandidates.add(node);
         syncViewportListenerBinding();
@@ -844,6 +1057,7 @@
   }
 
   document.addEventListener("play", onCapturedMediaEvent, true);
+  document.addEventListener("playing", onCapturedMediaEvent, true);
   document.addEventListener("loadedmetadata", onCapturedMediaEvent, true);
   document.addEventListener(
     "click",
@@ -889,4 +1103,16 @@
       scheduleLayoutSync();
     }
   });
+
+  if (typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__) {
+    globalThis.__RUSHDROP_TEST_HOOK__.video = {
+      extractVideoMetadata,
+      countDistinctMediaElements,
+      pickClosestAnchorForRect,
+      recordVideoPlay(el, ts) {
+        videoPlayMeta.set(el, { playStartedAt: ts });
+        lastPlayedVideoEl = el;
+      }
+    };
+  }
 })();

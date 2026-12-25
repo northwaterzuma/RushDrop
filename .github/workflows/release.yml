@@ -65,7 +65,7 @@ jobs:
           $dist = Join-Path $workspace 'dist'
           $components = Join-Path $dist 'components'
           New-Item -ItemType Directory -Force -Path (Join-Path $components 'yt-dlp') | Out-Null
-          New-Item -ItemType Directory -Force -Path (Join-Path $components 'deno') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $components 'quickjs') | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $components 'ffmpeg') | Out-Null
           $headers = @{ 'User-Agent' = 'rushdrop-release' }
           if ($env:GITHUB_TOKEN) {
@@ -81,47 +81,39 @@ jobs:
             return $actual
           }
 
-          # 1. yt-dlp (pinned 2026.12.12 + mandatory SHA2-256SUMS verification)
+          # 1. yt-dlp pre-unpacked onedir (pinned 2026.12.12 + mandatory SHA2-256SUMS verification)
           $ytdlpTag = '2026.12.12'
           $ytdlpRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/$ytdlpTag"
-          $ytdlpAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'yt-dlp.exe' } | Select-Object -First 1
+          $ytdlpAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'yt-dlp_win.zip' } | Select-Object -First 1
           $ytdlpSumsAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
           if (-not $ytdlpAsset -or -not $ytdlpSumsAsset) {
-            throw "yt-dlp.exe or SHA2-256SUMS missing in pinned release $ytdlpTag"
+            throw "yt-dlp_win.zip or SHA2-256SUMS missing in pinned release $ytdlpTag"
           }
-          $ytdlpPath = Join-Path $components 'yt-dlp/yt-dlp.exe'
-          Invoke-WebRequest -Headers $headers -Uri $ytdlpAsset.browser_download_url -OutFile $ytdlpPath
+          $ytdlpZip = Join-Path $dist 'yt-dlp_win.zip'
+          Invoke-WebRequest -Headers $headers -Uri $ytdlpAsset.browser_download_url -OutFile $ytdlpZip
           $ytdlpSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ytdlpSumsAsset.browser_download_url).Content)
-          $ytdlpSumLine = $ytdlpSumsText -split "`n" | Where-Object { $_ -match '(?i)^\s*([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$' } | Select-Object -First 1
+          $ytdlpSumLine = $ytdlpSumsText -split "`n" | Where-Object { $_ -match '(?i)^\s*([0-9a-f]{64})\s+\*?yt-dlp_win\.zip\s*$' } | Select-Object -First 1
           if (-not $ytdlpSumLine) {
-            throw "No SHA-256 entry for yt-dlp.exe in SHA2-256SUMS"
+            throw "No SHA-256 entry for yt-dlp_win.zip in SHA2-256SUMS"
           }
           $ytdlpExpected = ($ytdlpSumLine.Trim() -split '\s+')[0]
-          $ytdlpSha = Assert-FileSha256 $ytdlpPath $ytdlpExpected "yt-dlp.exe ($ytdlpTag)"
+          $null = Assert-FileSha256 $ytdlpZip $ytdlpExpected "yt-dlp_win.zip ($ytdlpTag)"
+          $ytdlpDir = Join-Path $components 'yt-dlp'
+          Expand-Archive -Path $ytdlpZip -DestinationPath $ytdlpDir -Force
+          $ytdlpPath = Join-Path $ytdlpDir 'yt-dlp.exe'
+          if (-not (Test-Path $ytdlpPath)) {
+            throw "yt-dlp.exe not found after extracting yt-dlp_win.zip"
+          }
+          $ytdlpSha = (Get-FileHash -Algorithm SHA256 $ytdlpPath).Hash.ToLowerInvariant()
 
-          # 2. Deno (pinned v2.9.9 + mandatory .sha256sum zip verification)
-          $denoTag = 'v2.9.9'
-          $denoRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/denoland/deno/releases/tags/$denoTag"
-          $denoAssetName = 'deno-x86_64-pc-windows-msvc.zip'
-          $denoAsset = $denoRelease.assets | Where-Object { $_.name -eq $denoAssetName } | Select-Object -First 1
-          $denoSumAsset = $denoRelease.assets | Where-Object { $_.name -eq "$denoAssetName.sha256sum" } | Select-Object -First 1
-          if (-not $denoAsset -or -not $denoSumAsset) {
-            throw "deno archive or sha256sum missing in pinned release $denoTag"
-          }
-          $denoZip = Join-Path $dist 'deno.zip'
-          Invoke-WebRequest -Headers $headers -Uri $denoAsset.browser_download_url -OutFile $denoZip
-          $denoSumText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $denoSumAsset.browser_download_url).Content)
-          if ($denoSumText -notmatch '(?i)([0-9a-f]{64})') {
-            throw "Unable to parse deno sha256sum content: $denoSumText"
-          }
-          $null = Assert-FileSha256 $denoZip $Matches[1] "$denoAssetName ($denoTag)"
-          $denoTmp = Join-Path $dist 'deno-unpack'
-          Expand-Archive -Path $denoZip -DestinationPath $denoTmp -Force
-          $denoExe = Get-ChildItem -Path $denoTmp -Recurse -Filter 'deno.exe' | Select-Object -First 1
-          if (-not $denoExe) { throw 'deno.exe not found in official zip' }
-          $denoPath = Join-Path $components 'deno/deno.exe'
-          Copy-Item $denoExe.FullName $denoPath -Force
-          $denoSha = (Get-FileHash -Algorithm SHA256 $denoPath).Hash.ToLowerInvariant()
+          # 2. QuickJS-ng (pinned v0.19.0, 1.89 MiB vs 96.7 MiB Deno + pinned SHA-256 verification)
+          $qjsTag = 'v0.19.0'
+          $qjsAssetName = 'qjs-windows-x86_64.exe'
+          $qjsExpectedSha = 'b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c'
+          $qjsUrl = "https://github.com/quickjs-ng/quickjs/releases/download/$qjsTag/$qjsAssetName"
+          $qjsPath = Join-Path $components 'quickjs/qjs.exe'
+          Invoke-WebRequest -Headers $headers -Uri $qjsUrl -OutFile $qjsPath
+          $qjsSha = Assert-FileSha256 $qjsPath $qjsExpectedSha "$qjsAssetName ($qjsTag)"
 
           # 3. FFmpeg / ffprobe (custom static minimal remux-only n9.1 built in CI, zero codecs/filters)
           $ffmpegVersion = 'n9.1'
@@ -138,25 +130,34 @@ jobs:
           $manifest = [ordered]@{
             schema_version = 1
             project = 'RushDrop'
-            component_set_id = "ytdlp-$ytdlpTag-deno-$denoTag-ffmpeg-$ffmpegVersion-remux"
+            component_set_id = "ytdlp-$ytdlpTag-quickjs-$qjsTag-ffmpeg-$ffmpegVersion-remux"
             status = 'resolved_verified'
             resolved_at_utc = (Get-Date).ToUniversalTime().ToString('o')
             platform_triple = 'x86_64-pc-windows-msvc'
             components = @(
               [ordered]@{ id = 'yt-dlp'; role = 'extract_transfer_postprocess'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense' }
               [ordered]@{ id = 'yt-dlp-ejs'; role = 'bundled_signature_solver'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'bundled_in_yt_dlp_executable'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense and bundled notices' }
-              [ordered]@{ id = 'deno'; role = 'javascript_runtime'; version = $denoTag; sha256 = $denoSha; relative_executable = 'components/deno/deno.exe'; compatibility_verified = $true; status = 'verified'; source_url = $denoAsset.browser_download_url; license = 'MIT' }
+              [ordered]@{ id = 'quickjs'; role = 'javascript_runtime'; version = $qjsTag; sha256 = $qjsSha; relative_executable = 'components/quickjs/qjs.exe'; compatibility_verified = $true; status = 'verified'; source_url = $qjsUrl; license = 'MIT' }
               [ordered]@{ id = 'ffmpeg'; role = 'remux_only'; version = "$ffmpegVersion-remux"; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegSourceUrl; license = 'LGPL-2.1-or-later' }
               [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = "$ffmpegVersion-remux"; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegSourceUrl; license = 'LGPL-2.1-or-later' }
             )
-            note = 'Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (SChannel TLS, zero codecs/filters).'
+            note = 'Generated in GitHub Actions from pinned/verified pre-unpacked yt-dlp onedir, QuickJS-ng v0.19.0, and custom minimal remux-only FFmpeg n9.1 (SChannel TLS, zero codecs/filters).'
           }
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path $dist 'resolved-COMPONENT_LOCK.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
 
-      - name: Assemble dist/ Portable & Extension Package
+      - name: Assemble dist/ Core & Full Portable Packages
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist/rushdrop-win64-core/extension | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop.exe dist/rushdrop-win64-core/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-cli.exe dist/rushdrop-win64-core/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-mcp.exe dist/rushdrop-win64-core/
+          Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop-nmhost.exe dist/rushdrop-win64-core/
+          Copy-Item extension/* dist/rushdrop-win64-core/extension/ -Recurse
+          Copy-Item COMPONENT_LOCK.json, THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rushdrop-win64-core/
+          Compress-Archive -Path dist/rushdrop-win64-core/* -DestinationPath dist/rushdrop-win64-core.zip -Force
+
           New-Item -ItemType Directory -Force -Path dist/rushdrop-win64/extension | Out-Null
           New-Item -ItemType Directory -Force -Path dist/rushdrop-win64/components | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/rushdrop.exe dist/rushdrop-win64/
@@ -253,6 +254,7 @@ jobs:
         with:
           name: rushdrop-win64-portable
           path: |
+            dist/rushdrop-win64-core.zip
             dist/rushdrop-win64-portable.zip
             dist/rushdrop-win64-bt-portable.zip
 
@@ -337,48 +339,41 @@ jobs:
 
           dist = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist")
           comps = os.path.join(dist, "components")
-          for sub in ("yt-dlp", "deno", "ffmpeg"):
+          for sub in ("yt-dlp", "quickjs", "ffmpeg"):
               os.makedirs(os.path.join(comps, sub), exist_ok=True)
 
-          # 1. yt-dlp_linux (pinned 2026.12.12)
+          # 1. yt-dlp_linux.zip pre-unpacked onedir (pinned 2026.12.12)
           ytdlp_tag = "2026.12.12"
           rel = fetch_json(f"https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/{ytdlp_tag}")
           assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
-          ytdlp_path = os.path.join(comps, "yt-dlp", "yt-dlp")
-          ytdlp_sha = download(assets["yt-dlp_linux"], ytdlp_path)
+          ytdlp_zip = os.path.join(dist, "yt-dlp_linux.zip")
+          ytdlp_zip_sha = download(assets["yt-dlp_linux.zip"], ytdlp_zip)
           sums = fetch_bytes(assets["SHA2-256SUMS"]).decode("utf-8")
-          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_linux\s*$", sums)
+          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_linux\.zip\s*$", sums)
           if not m:
-              raise SystemExit("No SHA-256 entry for yt-dlp_linux")
-          assert_sha(ytdlp_sha, m.group(1), "yt-dlp_linux")
+              raise SystemExit("No SHA-256 entry for yt-dlp_linux.zip")
+          assert_sha(ytdlp_zip_sha, m.group(1), "yt-dlp_linux.zip")
+          ytdlp_dir = os.path.join(comps, "yt-dlp")
+          with zipfile.ZipFile(ytdlp_zip) as zf:
+              zf.extractall(ytdlp_dir)
+          ytdlp_path = os.path.join(ytdlp_dir, "yt-dlp_linux")
+          if not os.path.isfile(ytdlp_path):
+              ytdlp_path = os.path.join(ytdlp_dir, "yt-dlp")
+          if not os.path.isfile(ytdlp_path):
+              raise SystemExit("yt-dlp executable missing after extracting yt-dlp_linux.zip")
           chmod_x(ytdlp_path)
+          ytdlp_rel = f"components/yt-dlp/{os.path.basename(ytdlp_path)}"
+          ytdlp_sha = sha256_file(ytdlp_path)
 
-          # 2. deno (pinned v2.9.9)
-          deno_tag = "v2.9.9"
-          deno_asset_name = "deno-x86_64-unknown-linux-gnu.zip"
-          rel = fetch_json(f"https://api.github.com/repos/denoland/deno/releases/tags/{deno_tag}")
-          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
-          deno_zip = os.path.join(dist, "deno.zip")
-          deno_zip_sha = download(assets[deno_asset_name], deno_zip)
-          sum_text = fetch_bytes(assets[f"{deno_asset_name}.sha256sum"]).decode("utf-8")
-          m = re.search(r"(?i)([0-9a-f]{64})", sum_text)
-          if not m:
-              raise SystemExit(f"Unable to parse deno sha256sum: {sum_text}")
-          assert_sha(deno_zip_sha, m.group(1), deno_asset_name)
-          deno_tmp = os.path.join(dist, "deno-unpack")
-          with zipfile.ZipFile(deno_zip) as zf:
-              zf.extractall(deno_tmp)
-          deno_path = os.path.join(comps, "deno", "deno")
-          found_deno = None
-          for root_d, _, files in os.walk(deno_tmp):
-              if "deno" in files:
-                  found_deno = os.path.join(root_d, "deno")
-                  break
-          if not found_deno:
-              raise SystemExit("deno binary not found in zip")
-          shutil.copy2(found_deno, deno_path)
-          chmod_x(deno_path)
-          deno_sha = sha256_file(deno_path)
+          # 2. QuickJS-ng (pinned v0.19.0, 2.68 MiB vs ~100 MiB Deno)
+          qjs_tag = "v0.19.0"
+          qjs_asset_name = "qjs-linux-x86_64"
+          qjs_expected = "a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb"
+          qjs_url = f"https://github.com/quickjs-ng/quickjs/releases/download/{qjs_tag}/{qjs_asset_name}"
+          qjs_path = os.path.join(comps, "quickjs", "qjs")
+          qjs_sha = download(qjs_url, qjs_path)
+          assert_sha(qjs_sha, qjs_expected, qjs_asset_name)
+          chmod_x(qjs_path)
 
           # 3. FFmpeg / ffprobe (custom minimal remux-only n9.1 built in CI, OpenSSL TLS, zero codecs/filters)
           ffmpeg_ver = "n9.1"
@@ -390,31 +385,40 @@ jobs:
           ffmpeg_sha = sha256_file(ffmpeg_path)
           ffprobe_sha = sha256_file(ffprobe_path)
 
-          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_linux"
-          deno_url = f"https://github.com/denoland/deno/releases/download/{deno_tag}/{deno_asset_name}"
+          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_linux.zip"
           manifest = {
               "schema_version": 1,
               "project": "RushDrop",
-              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-remux",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-quickjs-{qjs_tag}-ffmpeg-{ffmpeg_ver}-remux",
               "status": "resolved_verified",
               "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "platform_triple": "x86_64-unknown-linux-gnu",
               "components": [
-                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
-                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
-                  {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
+                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": ytdlp_rel, "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
+                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": ytdlp_rel, "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
+                  {"id": "quickjs", "role": "javascript_runtime", "version": qjs_tag, "sha256": qjs_sha, "relative_executable": "components/quickjs/qjs", "compatibility_verified": True, "status": "verified", "source_url": qjs_url, "license": "MIT"},
                   {"id": "ffmpeg", "role": "remux_only", "version": f"{ffmpeg_ver}-remux", "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-3.0-or-later"},
                   {"id": "ffprobe", "role": "media_inspection", "version": f"{ffmpeg_ver}-remux", "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-3.0-or-later"},
               ],
-              "note": "Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (OpenSSL TLS, zero codecs/filters).",
+              "note": "Generated in GitHub Actions from pinned/verified pre-unpacked yt-dlp onedir, QuickJS-ng v0.19.0, and custom minimal remux-only FFmpeg n9.1 (OpenSSL TLS, zero codecs/filters).",
           }
           with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
           print("Linux component lock resolved OK:", manifest["component_set_id"])
           PY
 
-      - name: Assemble dist/ Linux Portable Package
+      - name: Assemble dist/ Linux Core & Full Portable Packages
         run: |
+          mkdir -p dist/rushdrop-linux-x86_64-core/extension
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop dist/rushdrop-linux-x86_64-core/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-cli dist/rushdrop-linux-x86_64-core/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-mcp dist/rushdrop-linux-x86_64-core/
+          cp target/x86_64-unknown-linux-gnu/release/rushdrop-nmhost dist/rushdrop-linux-x86_64-core/
+          chmod +x dist/rushdrop-linux-x86_64-core/rushdrop dist/rushdrop-linux-x86_64-core/rushdrop-cli dist/rushdrop-linux-x86_64-core/rushdrop-mcp dist/rushdrop-linux-x86_64-core/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-linux-x86_64-core/extension/
+          cp COMPONENT_LOCK.json THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-linux-x86_64-core/
+          tar -czf dist/rushdrop-linux-x86_64-core.tar.gz -C dist/rushdrop-linux-x86_64-core .
+
           mkdir -p dist/rushdrop-linux-x86_64/extension dist/rushdrop-linux-x86_64/components
           cp target/x86_64-unknown-linux-gnu/release/rushdrop dist/rushdrop-linux-x86_64/
           cp target/x86_64-unknown-linux-gnu/release/rushdrop-cli dist/rushdrop-linux-x86_64/
@@ -553,6 +557,7 @@ jobs:
         with:
           name: rushdrop-linux-x86_64-portable
           path: |
+            dist/rushdrop-linux-x86_64-core.tar.gz
             dist/rushdrop-linux-x86_64-portable.tar.gz
             dist/rushdrop-linux-x86_64-bt-portable.tar.gz
             dist/rushdrop-fnos-docker-image.tar.gz
@@ -638,45 +643,39 @@ jobs:
           for sub in ("yt-dlp", "deno", "ffmpeg"):
               os.makedirs(os.path.join(comps, sub), exist_ok=True)
 
-          # 1. yt-dlp_macos (pinned 2026.12.12)
+          # 1. yt-dlp_macos.zip pre-unpacked onedir (pinned 2026.12.12)
           ytdlp_tag = "2026.12.12"
           rel = fetch_json(f"https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/{ytdlp_tag}")
           assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
-          ytdlp_path = os.path.join(comps, "yt-dlp", "yt-dlp")
-          ytdlp_sha = download(assets["yt-dlp_macos"], ytdlp_path)
+          ytdlp_zip = os.path.join(dist, "yt-dlp_macos.zip")
+          ytdlp_zip_sha = download(assets["yt-dlp_macos.zip"], ytdlp_zip)
           sums = fetch_bytes(assets["SHA2-256SUMS"]).decode("utf-8")
-          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_macos\s*$", sums)
+          m = re.search(r"(?im)^\s*([0-9a-f]{64})\s+\*?yt-dlp_macos\.zip\s*$", sums)
           if not m:
-              raise SystemExit("No SHA-256 entry for yt-dlp_macos")
-          assert_sha(ytdlp_sha, m.group(1), "yt-dlp_macos")
+              raise SystemExit("No SHA-256 entry for yt-dlp_macos.zip")
+          assert_sha(ytdlp_zip_sha, m.group(1), "yt-dlp_macos.zip")
+          ytdlp_dir = os.path.join(comps, "yt-dlp")
+          with zipfile.ZipFile(ytdlp_zip) as zf:
+              zf.extractall(ytdlp_dir)
+          ytdlp_path = os.path.join(ytdlp_dir, "yt-dlp_macos")
+          if not os.path.isfile(ytdlp_path):
+              ytdlp_path = os.path.join(ytdlp_dir, "yt-dlp")
+          if not os.path.isfile(ytdlp_path):
+              raise SystemExit("yt-dlp executable missing after extracting yt-dlp_macos.zip")
           chmod_x(ytdlp_path)
+          ytdlp_rel = f"components/yt-dlp/{os.path.basename(ytdlp_path)}"
+          ytdlp_sha = sha256_file(ytdlp_path)
 
-          # 2. deno (pinned v2.9.9)
-          deno_tag = "v2.9.9"
-          deno_asset_name = "deno-aarch64-apple-darwin.zip"
-          rel = fetch_json(f"https://api.github.com/repos/denoland/deno/releases/tags/{deno_tag}")
-          assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
-          deno_zip = os.path.join(dist, "deno.zip")
-          deno_zip_sha = download(assets[deno_asset_name], deno_zip)
-          sum_text = fetch_bytes(assets[f"{deno_asset_name}.sha256sum"]).decode("utf-8")
-          m = re.search(r"(?i)([0-9a-f]{64})", sum_text)
-          if not m:
-              raise SystemExit(f"Unable to parse deno sha256sum: {sum_text}")
-          assert_sha(deno_zip_sha, m.group(1), deno_asset_name)
-          deno_tmp = os.path.join(dist, "deno-unpack")
-          with zipfile.ZipFile(deno_zip) as zf:
-              zf.extractall(deno_tmp)
-          deno_path = os.path.join(comps, "deno", "deno")
-          found_deno = None
-          for root_d, _, files in os.walk(deno_tmp):
-              if "deno" in files:
-                  found_deno = os.path.join(root_d, "deno")
-                  break
-          if not found_deno:
-              raise SystemExit("deno binary not found in zip")
-          shutil.copy2(found_deno, deno_path)
-          chmod_x(deno_path)
-          deno_sha = sha256_file(deno_path)
+          # 2. QuickJS-ng (pinned v0.19.0, 1.35 MiB vs ~95 MiB Deno)
+          qjs_tag = "v0.19.0"
+          qjs_asset_name = "qjs-darwin-arm64"
+          qjs_expected = "7d5cb645b74e3c3f69b5b3b1c0467851d8d6e597c6edff12f60492a5af09e662"
+          qjs_url = f"https://github.com/quickjs-ng/quickjs/releases/download/{qjs_tag}/{qjs_asset_name}"
+          os.makedirs(os.path.join(comps, "quickjs"), exist_ok=True)
+          qjs_path = os.path.join(comps, "quickjs", "qjs")
+          qjs_sha = download(qjs_url, qjs_path)
+          assert_sha(qjs_sha, qjs_expected, qjs_asset_name)
+          chmod_x(qjs_path)
 
           # 3. FFmpeg / ffprobe (custom minimal remux-only n9.1 built in CI, SecureTransport TLS, zero codecs/filters)
           ffmpeg_ver = "n9.1"
@@ -688,31 +687,40 @@ jobs:
           ffmpeg_sha = sha256_file(ffmpeg_path)
           ffprobe_sha = sha256_file(ffprobe_path)
 
-          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_macos"
-          deno_url = f"https://github.com/denoland/deno/releases/download/{deno_tag}/{deno_asset_name}"
+          ytdlp_url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp_tag}/yt-dlp_macos.zip"
           manifest = {
               "schema_version": 1,
               "project": "RushDrop",
-              "component_set_id": f"ytdlp-{ytdlp_tag}-deno-{deno_tag}-ffmpeg-{ffmpeg_ver}-remux",
+              "component_set_id": f"ytdlp-{ytdlp_tag}-quickjs-{qjs_tag}-ffmpeg-{ffmpeg_ver}-remux",
               "status": "resolved_verified",
               "resolved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "platform_triple": "aarch64-apple-darwin",
               "components": [
-                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
-                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": "components/yt-dlp/yt-dlp", "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
-                  {"id": "deno", "role": "javascript_runtime", "version": deno_tag, "sha256": deno_sha, "relative_executable": "components/deno/deno", "compatibility_verified": True, "status": "verified", "source_url": deno_url, "license": "MIT"},
+                  {"id": "yt-dlp", "role": "extract_transfer_postprocess", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": ytdlp_rel, "compatibility_verified": True, "status": "verified", "source_url": ytdlp_url, "license": "Unlicense"},
+                  {"id": "yt-dlp-ejs", "role": "bundled_signature_solver", "version": ytdlp_tag, "sha256": ytdlp_sha, "relative_executable": ytdlp_rel, "compatibility_verified": True, "status": "bundled_in_yt_dlp_executable", "source_url": ytdlp_url, "license": "Unlicense and bundled notices"},
+                  {"id": "quickjs", "role": "javascript_runtime", "version": qjs_tag, "sha256": qjs_sha, "relative_executable": "components/quickjs/qjs", "compatibility_verified": True, "status": "verified", "source_url": qjs_url, "license": "MIT"},
                   {"id": "ffmpeg", "role": "remux_only", "version": f"{ffmpeg_ver}-remux", "sha256": ffmpeg_sha, "relative_executable": "components/ffmpeg/ffmpeg", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-2.1-or-later"},
                   {"id": "ffprobe", "role": "media_inspection", "version": f"{ffmpeg_ver}-remux", "sha256": ffprobe_sha, "relative_executable": "components/ffmpeg/ffprobe", "compatibility_verified": True, "status": "verified", "source_url": ffmpeg_source_url, "license": "LGPL-2.1-or-later"},
               ],
-              "note": "Generated in GitHub Actions from pinned/verified official release assets and custom minimal remux-only FFmpeg n9.1 (SecureTransport TLS, zero codecs/filters).",
+              "note": "Generated in GitHub Actions from pinned/verified pre-unpacked yt-dlp onedir, QuickJS-ng v0.19.0, and custom minimal remux-only FFmpeg n9.1 (SecureTransport TLS, zero codecs/filters).",
           }
           with open(os.path.join(dist, "resolved-COMPONENT_LOCK.json"), "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
           print("macOS component lock resolved OK:", manifest["component_set_id"])
           PY
 
-      - name: Assemble dist/ macOS ARM64 Portable Package
+      - name: Assemble dist/ macOS ARM64 Core & Full Portable Packages
         run: |
+          mkdir -p dist/rushdrop-macos-arm64-core/extension
+          cp target/aarch64-apple-darwin/release/rushdrop dist/rushdrop-macos-arm64-core/
+          cp target/aarch64-apple-darwin/release/rushdrop-cli dist/rushdrop-macos-arm64-core/
+          cp target/aarch64-apple-darwin/release/rushdrop-mcp dist/rushdrop-macos-arm64-core/
+          cp target/aarch64-apple-darwin/release/rushdrop-nmhost dist/rushdrop-macos-arm64-core/
+          chmod +x dist/rushdrop-macos-arm64-core/rushdrop dist/rushdrop-macos-arm64-core/rushdrop-cli dist/rushdrop-macos-arm64-core/rushdrop-mcp dist/rushdrop-macos-arm64-core/rushdrop-nmhost
+          cp -r extension/* dist/rushdrop-macos-arm64-core/extension/
+          cp COMPONENT_LOCK.json THIRD_PARTY_NOTICES LICENSE agent.md examples/config.toml dist/rushdrop-macos-arm64-core/
+          tar -czf dist/rushdrop-macos-arm64-core.tar.gz -C dist/rushdrop-macos-arm64-core .
+
           mkdir -p dist/rushdrop-macos-arm64/extension dist/rushdrop-macos-arm64/components
           cp target/aarch64-apple-darwin/release/rushdrop dist/rushdrop-macos-arm64/
           cp target/aarch64-apple-darwin/release/rushdrop-cli dist/rushdrop-macos-arm64/
@@ -777,6 +785,7 @@ jobs:
         with:
           name: rushdrop-macos-arm64-portable
           path: |
+            dist/rushdrop-macos-arm64-core.tar.gz
             dist/rushdrop-macos-arm64-portable.tar.gz
             dist/rushdrop-macos-arm64-bt-portable.tar.gz
 
@@ -823,7 +832,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum rushdrop-win64-portable.zip rushdrop-win64-bt-portable.zip rushdrop-linux-x86_64-portable.tar.gz rushdrop-linux-x86_64-bt-portable.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-macos-arm64-bt-portable.tar.gz rushdrop-fnos-docker-image.tar.gz rushdrop-ext-chromium-store.zip rushdrop-ext-firefox-amo.zip > SHA256SUMS.txt
+          sha256sum rushdrop-win64-core.zip rushdrop-win64-portable.zip rushdrop-win64-bt-portable.zip rushdrop-linux-x86_64-core.tar.gz rushdrop-linux-x86_64-portable.tar.gz rushdrop-linux-x86_64-bt-portable.tar.gz rushdrop-macos-arm64-core.tar.gz rushdrop-macos-arm64-portable.tar.gz rushdrop-macos-arm64-bt-portable.tar.gz rushdrop-fnos-docker-image.tar.gz rushdrop-ext-chromium-store.zip rushdrop-ext-firefox-amo.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
@@ -835,10 +844,13 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
+            dist/rushdrop-win64-core.zip
             dist/rushdrop-win64-portable.zip
             dist/rushdrop-win64-bt-portable.zip
+            dist/rushdrop-linux-x86_64-core.tar.gz
             dist/rushdrop-linux-x86_64-portable.tar.gz
             dist/rushdrop-linux-x86_64-bt-portable.tar.gz
+            dist/rushdrop-macos-arm64-core.tar.gz
             dist/rushdrop-macos-arm64-portable.tar.gz
             dist/rushdrop-macos-arm64-bt-portable.tar.gz
             dist/rushdrop-fnos-docker-image.tar.gz

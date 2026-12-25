@@ -1129,7 +1129,9 @@ fn probe_media_formats_with_locked_ytdlp(
     };
     let deno_bin = mdm_tools::resolve_preferred_js_runtime(
         &root,
-        &component_path(&manifest, &root, "deno").unwrap_or_else(|| root.join(deno_fallback)),
+        &component_path(&manifest, &root, "quickjs")
+            .or_else(|| component_path(&manifest, &root, "deno"))
+            .unwrap_or_else(|| root.join(deno_fallback)),
     );
     let effective_manual_proxy = if normalized_net_mode == "manual" {
         proxy_url
@@ -2417,8 +2419,12 @@ fn handle_request(
     } else {
         "components/ffmpeg/ffprobe"
     };
-    let deno_bin = component_path(&manifest, &root, "deno")
-        .unwrap_or_else(|| root.join(deno_fallback));
+    let deno_bin = mdm_tools::resolve_preferred_js_runtime(
+        &root,
+        &component_path(&manifest, &root, "quickjs")
+            .or_else(|| component_path(&manifest, &root, "deno"))
+            .unwrap_or_else(|| root.join(deno_fallback)),
+    );
     let ffmpeg_bin = component_path(&manifest, &root, "ffmpeg")
         .unwrap_or_else(|| root.join(ffmpeg_fallback));
     let ffprobe_bin = component_path(&manifest, &root, "ffprobe")

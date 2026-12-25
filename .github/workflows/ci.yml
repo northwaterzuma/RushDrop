@@ -32,6 +32,10 @@ jobs:
         run: |
           python3 scripts/check_repo_privacy.py
 
+      - name: Check Release Contracts & Crate Decoupling Boundaries
+        run: |
+          python3 scripts/check_release_contracts.py
+
       - name: Run Offline Deterministic Verification Suite (P0..P5)
         run: |
           python3 tests/run_offline_verification.py

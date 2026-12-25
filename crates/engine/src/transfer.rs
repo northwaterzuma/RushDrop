@@ -551,18 +551,89 @@ fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> Result<(), Error
     })
 }
 
-fn flush_segment_buffer(
-    file: &File,
-    buf_base_offset: &mut u64,
-    buf: &mut Vec<u8>,
-) -> Result<(), ErrorDetail> {
-    if buf.is_empty() {
-        return Ok(());
+/// Typed proof that bytes up to this offset have already been written to the OS file.
+/// Prevents committing unflushed RAM buffer offsets into `SegmentPlanner` or checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlushedOffset(u64);
+
+/// Coalesces small HTTP chunks in memory and only yields a `FlushedOffset` after
+/// positioned OS writes succeed, making unflushed-progress commits a compile-time error.
+struct SegmentWriteBuffer {
+    flushed_offset: u64,
+    buf: Vec<u8>,
+}
+
+impl SegmentWriteBuffer {
+    fn new(start_offset: u64, capacity: usize) -> Self {
+        Self {
+            flushed_offset: start_offset,
+            buf: Vec::with_capacity(capacity),
+        }
     }
-    write_all_at_offset(file, *buf_base_offset, buf)?;
-    *buf_base_offset += buf.len() as u64;
-    buf.clear();
-    Ok(())
+
+    #[inline]
+    fn flushed_offset(&self) -> FlushedOffset {
+        FlushedOffset(self.flushed_offset)
+    }
+
+    #[inline]
+    fn buffered_end(&self) -> u64 {
+        self.flushed_offset.saturating_add(self.buf.len() as u64)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline]
+    fn push_slice(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    #[inline]
+    fn discard(&mut self) {
+        self.buf.clear();
+    }
+
+    fn flush_up_to(
+        &mut self,
+        file: &File,
+        max_end: Option<u64>,
+    ) -> Result<FlushedOffset, ErrorDetail> {
+        if self.buf.is_empty() {
+            return Ok(self.flushed_offset());
+        }
+        let write_len = match max_end {
+            Some(end) => {
+                let rem = end.saturating_sub(self.flushed_offset) as usize;
+                self.buf.len().min(rem)
+            }
+            None => self.buf.len(),
+        };
+        if write_len > 0 {
+            write_all_at_offset(file, self.flushed_offset, &self.buf[..write_len])?;
+            self.flushed_offset += write_len as u64;
+        }
+        self.buf.clear();
+        Ok(FlushedOffset(self.flushed_offset))
+    }
+}
+
+fn commit_flushed_progress(
+    rt: &mut PlannerRuntime,
+    worker_id: &str,
+    segment_id: u32,
+    seg_gen: u64,
+    flushed: FlushedOffset,
+) -> Result<(), ErrorDetail> {
+    rt.planner
+        .commit_progress_by_worker(worker_id, segment_id, seg_gen, flushed.0)
 }
 
 /// Probes network/proxy reachability against `target_url` with credential redaction and zero silent fallback.
@@ -1233,9 +1304,8 @@ pub(crate) async fn acquire_rate_budget(
     }
 }
 
-async fn write_chunk_rate_limited_buffered(
-    buf: &mut Vec<u8>,
-    write_offset: &mut u64,
+async fn buffer_chunk_rate_limited(
+    write_buf: &mut SegmentWriteBuffer,
     bytes: &[u8],
     limiter: &SharedRateLimiter,
     cancel_flag: &AtomicBool,
@@ -1243,9 +1313,7 @@ async fn write_chunk_rate_limited_buffered(
     let mut pos = 0usize;
     while pos < bytes.len() {
         let granted = acquire_rate_budget(limiter, bytes.len() - pos, cancel_flag).await?;
-        let slice = &bytes[pos..pos + granted];
-        buf.extend_from_slice(slice);
-        *write_offset += granted as u64;
+        write_buf.push_slice(&bytes[pos..pos + granted]);
         pos += granted;
     }
     Ok(())
@@ -1303,9 +1371,8 @@ where
         };
 
         let mut seg_gen = lease.generation;
-        let mut write_offset = lease.committed_offset;
         let mut target_end = lease.end;
-        let req_start = write_offset;
+        let req_start = lease.committed_offset;
 
         if req_start >= target_end {
             let mut rt = runtime.lock().unwrap();
@@ -1442,20 +1509,18 @@ where
 
         let effective_buf_limit =
             SEGMENT_WRITE_BUFFER_BYTES.min((config.checkpoint_interval_bytes as usize).max(16 * 1024));
-        let mut write_buf = Vec::with_capacity(effective_buf_limit.min(
-            target_end.saturating_sub(req_start).max(16 * 1024) as usize,
-        ));
-        let mut buf_base_offset = write_offset;
+        let mut write_buf = SegmentWriteBuffer::new(
+            req_start,
+            effective_buf_limit.min(target_end.saturating_sub(req_start).max(16 * 1024) as usize),
+        );
         let mut last_flush_at = Instant::now();
 
         let mut received_this_resp = 0u64;
         let mut split_aborted = false;
 
         // Flush helper: writes buffered bytes to disk ONLY if still owned, clamped to current target_end,
-        // and commits `buf_base_offset` to the planner strictly AFTER the OS write succeeds.
-        let flush_and_commit = |buf: &mut Vec<u8>,
-                                base_off: &mut u64,
-                                w_off: &mut u64,
+        // and commits the typed `FlushedOffset` to the planner strictly AFTER the OS write succeeds.
+        let flush_and_commit = |buf: &mut SegmentWriteBuffer,
                                 cur_gen: &mut u64,
                                 cur_end: &mut u64,
                                 aborted: &mut bool|
@@ -1464,16 +1529,15 @@ where
                 return Ok((None, None));
             }
             if downgraded_single_stream {
-                flush_segment_buffer(&part_file, base_off, buf)?;
-                *w_off = *base_off;
+                let _ = buf.flush_up_to(&part_file, None)?;
                 return Ok((None, None));
             }
             // Verify ownership & latest bounds BEFORE writing so an evicted worker never clobbers a rescuer.
-            let allowed_len = {
+            let max_end = {
                 let rt = runtime.lock().unwrap();
                 if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
                     *aborted = true;
-                    buf.clear();
+                    buf.discard();
                     return Ok((None, None));
                 }
                 if let Some((latest_gen, _, latest_end)) = rt.planner.segment_bounds(lease.segment_id) {
@@ -1482,28 +1546,25 @@ where
                         *cur_end = latest_end;
                     }
                 }
-                let rem = cur_end.saturating_sub(*base_off) as usize;
-                buf.len().min(rem)
+                *cur_end
             };
-            if allowed_len == 0 {
+            if max_end <= buf.flushed_offset().0 {
                 *aborted = true;
-                buf.clear();
+                buf.discard();
                 return Ok((None, None));
             }
-            write_all_at_offset(&part_file, *base_off, &buf[..allowed_len])?;
-            *base_off += allowed_len as u64;
-            *w_off = *base_off;
-            buf.clear();
+            let flushed = buf.flush_up_to(&part_file, Some(max_end))?;
 
             let mut emit_progress = None;
             let mut pending_checkpoint = None;
             {
                 let mut rt = runtime.lock().unwrap();
-                match rt.planner.commit_progress_by_worker(
+                match commit_flushed_progress(
+                    &mut rt,
                     &worker_id,
                     lease.segment_id,
                     *cur_gen,
-                    *base_off,
+                    flushed,
                 ) {
                     Ok(()) => {}
                     Err(e) if e.code == ErrorCode::RevisionConflict => {
@@ -1513,12 +1574,13 @@ where
                         {
                             *cur_gen = new_gen;
                             *cur_end = new_end;
-                            if *base_off <= *cur_end {
-                                let _ = rt.planner.commit_progress_by_worker(
+                            if flushed.0 <= *cur_end {
+                                let _ = commit_flushed_progress(
+                                    &mut rt,
                                     &worker_id,
                                     lease.segment_id,
                                     *cur_gen,
-                                    *base_off,
+                                    flushed,
                                 );
                             }
                         }
@@ -1564,8 +1626,6 @@ where
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = flush_and_commit(
                     &mut write_buf,
-                    &mut buf_base_offset,
-                    &mut write_offset,
                     &mut seg_gen,
                     &mut target_end,
                     &mut split_aborted,
@@ -1606,7 +1666,7 @@ where
                         target_end = latest_end;
                     }
                 }
-                let rem = target_end.saturating_sub(write_offset);
+                let rem = target_end.saturating_sub(write_buf.buffered_end());
                 if rem == 0 {
                     split_aborted = true;
                     break;
@@ -1614,9 +1674,8 @@ where
                 (chunk.len() as u64).min(rem) as usize
             };
 
-            write_chunk_rate_limited_buffered(
+            buffer_chunk_rate_limited(
                 &mut write_buf,
-                &mut write_offset,
                 &chunk[..slice_len],
                 &limiter,
                 &cancel_flag,
@@ -1624,15 +1683,13 @@ where
             .await?;
 
             let should_flush = write_buf.len() >= effective_buf_limit
-                || (!downgraded_single_stream && write_offset >= target_end)
+                || (!downgraded_single_stream && write_buf.buffered_end() >= target_end)
                 || last_flush_at.elapsed() >= Duration::from_millis(SEGMENT_FLUSH_MAX_AGE_MS);
 
             if should_flush {
                 last_flush_at = Instant::now();
                 let (emit_progress, pending_checkpoint) = flush_and_commit(
                     &mut write_buf,
-                    &mut buf_base_offset,
-                    &mut write_offset,
                     &mut seg_gen,
                     &mut target_end,
                     &mut split_aborted,
@@ -1647,15 +1704,13 @@ where
                 }
             }
 
-            if split_aborted || (!downgraded_single_stream && write_offset >= target_end) {
+            if split_aborted || (!downgraded_single_stream && write_buf.buffered_end() >= target_end) {
                 break;
             }
         }
 
         let (final_prog, final_ckpt) = flush_and_commit(
             &mut write_buf,
-            &mut buf_base_offset,
-            &mut write_offset,
             &mut seg_gen,
             &mut target_end,
             &mut split_aborted,
@@ -1684,12 +1739,13 @@ where
         {
             let mut rt = runtime.lock().unwrap();
             if downgraded_single_stream {
+                let final_flushed = write_buf.flushed_offset().0;
                 if let Some(seg) = rt.planner.segments.first_mut() {
-                    seg.committed_offset = write_offset;
-                    seg.end = write_offset;
+                    seg.committed_offset = final_flushed;
+                    seg.end = final_flushed;
                 }
-                rt.planner.total_bytes = write_offset;
-                rt.validator.total_bytes = Some(write_offset);
+                rt.planner.total_bytes = final_flushed;
+                rt.validator.total_bytes = Some(final_flushed);
             }
             rt.planner.release_worker(lease.segment_id, &worker_id);
             rt.active_workers = rt.active_workers.saturating_sub(1);

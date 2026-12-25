@@ -29,12 +29,13 @@ COPY ${DIST_DIR}/LICENSE /opt/rushdrop/LICENSE
 COPY ${DIST_DIR}/THIRD_PARTY_NOTICES /opt/rushdrop/THIRD_PARTY_NOTICES
 
 RUN chmod +x /opt/rushdrop/rushdrop /opt/rushdrop/rushdrop-cli \
-    && chmod +x /opt/rushdrop/components/ffmpeg/ffmpeg \
-                /opt/rushdrop/components/ffmpeg/ffprobe \
-    && (test ! -f /opt/rushdrop/components/yt-dlp/yt-dlp || chmod +x /opt/rushdrop/components/yt-dlp/yt-dlp) \
-    && (test ! -f /opt/rushdrop/components/yt-dlp/yt-dlp_linux || chmod +x /opt/rushdrop/components/yt-dlp/yt-dlp_linux) \
-    && (test ! -f /opt/rushdrop/components/quickjs/qjs || chmod +x /opt/rushdrop/components/quickjs/qjs) \
-    && (test ! -f /opt/rushdrop/components/deno/deno || chmod +x /opt/rushdrop/components/deno/deno) \
+    && grep -oE '"relative_executable"[[:space:]]*:[[:space:]]*"[^"]+"' /opt/rushdrop/COMPONENT_LOCK.json \
+       | sed -E 's/.*"([^"]+)"$/\1/' | sort -u \
+       | while IFS= read -r rel; do \
+           target="/opt/rushdrop/$rel"; \
+           test -f "$target" || { echo "Missing locked component binary: $target" >&2; exit 1; }; \
+           chmod +x "$target"; \
+         done \
     && (! ldd /opt/rushdrop/rushdrop | grep -q "not found" || (ldd /opt/rushdrop/rushdrop && exit 1)) \
     && (! ldd /opt/rushdrop/rushdrop-cli | grep -q "not found" || (ldd /opt/rushdrop/rushdrop-cli && exit 1)) \
     && (! ldd /opt/rushdrop/components/ffmpeg/ffmpeg | grep -q "not found" || (ldd /opt/rushdrop/components/ffmpeg/ffmpeg && exit 1)) \

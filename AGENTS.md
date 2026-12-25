@@ -47,6 +47,17 @@
 
 一个人负责共享 DTO、状态、协议；其余按 UI、engine、browser、media、release/test 分工。记录文件所有权，避免并发修改 app.rs、Cargo.lock、Schema。使用独立分支/工作树；集成人负责真实跨模块闭环，不能仅合并编译。
 
+## Shift-Left 防错协议
+
+每次修复真实故障或用户纠偏时，不得只做点状修补，必须按以下优先级把防错前置：
+1. **类型 / 数据结构 / 单一事实源（首选）**：通过类型边界让非法状态无法编译或无法表达（如 `SegmentWriteBuffer` + `FlushedOffset` 强制落盘后才可提交偏移），通过单一事实源消除多处路径/配置重复（如 `Dockerfile.nas` 直接读取 `COMPONENT_LOCK.json` 的 `relative_executable`）。
+2. **自动化测试 / 静态检查 / CI 前置门禁（次选）**：对无法纯靠类型拦截的架构边界与发布契约，写入 6 秒级离线门禁而非等待长链路 Release 才暴露：
+   - `python scripts/check_release_contracts.py`（守护 CLI/NMHost/MCP 不回引 `mdm-app`、`[profile.release]` 优化配置、`Dockerfile.nas` 单一事实源与 `release.yml` 产物/校验和对称性）
+   - `python scripts/check_repo_privacy.py`（零敏感 URL / 凭据 / 本机路径泄漏）
+   - `cargo test -p rushdrop-cli --test cli_and_agent_doc`（CLI 子命令与 `agent.md` 零漂移）
+   - `python tests/run_offline_verification.py`（25 项离线确定性协议套件）
+3. **规则沉淀（兜底）**：仅将无法自动化检验的协作纪律沉淀到本文件或 Skill，保持精简、可验证，避免过度工程化。
+
 ## 续接与完成
 
 每完成一个任务或上下文即将不足时，更新 TASKS.md、tasks.json 和 HANDOFF.md：真实路径/分支/commit、改动、测试命令与结果、证据、未运行项、决定、阻塞及下一条可执行动作。不要丢弃未提交修改。新 Agent 先读交接和 git status，再继续，不重新规划整个项目。

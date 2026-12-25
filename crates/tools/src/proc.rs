@@ -118,6 +118,29 @@ fn push_ytdlp_common_options(
     Ok(())
 }
 
+fn js_runtime_arg(js_bin: &Path) -> String {
+    let fname = js_bin
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname.starts_with("qjs") || fname.starts_with("quickjs") {
+        format!("quickjs:{}", js_bin.to_string_lossy())
+    } else {
+        format!("deno:{}", js_bin.to_string_lossy())
+    }
+}
+
+/// Resolves the fastest available JS runtime binary: prefers a lightweight `quickjs`/`qjs`
+/// binary if installed in `components/quickjs/`, otherwise falls back to the locked `deno` path.
+pub fn resolve_preferred_js_runtime(root: &Path, locked_deno: &Path) -> std::path::PathBuf {
+    let qjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    let qjs_path = root.join("components").join("quickjs").join(qjs_name);
+    if qjs_path.is_file() {
+        return qjs_path;
+    }
+    locked_deno.to_path_buf()
+}
+
 /// Constructs a hardened `yt-dlp` argv invocation bound to a verified component set and explicit proxy/cookie options.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ytdlp_command_with_options(
@@ -171,7 +194,7 @@ pub fn build_ytdlp_command_with_options(
     }
     args.extend([
         "--js-runtimes".to_string(),
-        format!("deno:{}", deno_bin.to_string_lossy()),
+        js_runtime_arg(deno_bin),
         "-f".to_string(),
         format_expr.to_string(),
         "-o".to_string(),
@@ -232,7 +255,7 @@ pub fn build_ytdlp_probe_command(
     push_ytdlp_common_options(&mut args, &options)?;
     args.extend([
         "--js-runtimes".to_string(),
-        format!("deno:{}", deno_bin.to_string_lossy()),
+        js_runtime_arg(deno_bin),
         "--".to_string(),
         page_url.to_string(),
     ]);

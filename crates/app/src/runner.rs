@@ -359,6 +359,20 @@ impl WorkerHandle {
             guard.retain(|_, (ts, _)| ts.elapsed() < FORMAT_PROBE_CACHE_TTL);
         }
 
+        if let Some(native_res) = try_native_zero_process_probe(
+            &self.tokio_rt,
+            trimmed,
+            &normalized_net,
+            proxy_url,
+            cookies_file,
+            referer,
+        ) {
+            if let Ok(mut guard) = self.format_probe_cache.lock() {
+                guard.insert(cache_key, (Instant::now(), native_res.clone()));
+            }
+            return Ok(native_res);
+        }
+
         let res = probe_media_formats_with_locked_ytdlp(
             trimmed,
             &normalized_net,
@@ -1049,6 +1063,49 @@ fn needs_chrome_tls_fallback(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn convert_native_probe_output(native: mdm_tools::NativeProbeOutput) -> MediaProbeResult {
+    MediaProbeResult {
+        title: native.title,
+        duration_sec: native.duration_sec,
+        cached: false,
+        formats: native
+            .formats
+            .into_iter()
+            .map(|f| MediaFormatOption {
+                label: f.label,
+                format_id: f.format_id,
+                height: f.height,
+                fps: f.fps,
+                ext: f.ext,
+                vcodec: f.vcodec,
+                acodec: f.acodec,
+                filesize_bytes: f.filesize_bytes,
+                has_audio: f.has_audio,
+                is_audio_only: f.is_audio_only,
+            })
+            .collect(),
+    }
+}
+
+fn try_native_zero_process_probe(
+    tokio_rt: &tokio::runtime::Runtime,
+    page_url: &str,
+    normalized_net_mode: &str,
+    proxy_url: Option<&str>,
+    cookies_file: Option<&str>,
+    referer: Option<&str>,
+) -> Option<MediaProbeResult> {
+    tokio_rt
+        .block_on(mdm_tools::probe_media_formats_native_async(
+            page_url,
+            normalized_net_mode,
+            proxy_url,
+            cookies_file,
+            referer,
+        ))
+        .map(convert_native_probe_output)
+}
+
 fn probe_media_formats_with_locked_ytdlp(
     page_url: &str,
     normalized_net_mode: &str,
@@ -1070,8 +1127,10 @@ fn probe_media_formats_with_locked_ytdlp(
     } else {
         "components/deno/deno"
     };
-    let deno_bin =
-        component_path(&manifest, &root, "deno").unwrap_or_else(|| root.join(deno_fallback));
+    let deno_bin = mdm_tools::resolve_preferred_js_runtime(
+        &root,
+        &component_path(&manifest, &root, "deno").unwrap_or_else(|| root.join(deno_fallback)),
+    );
     let effective_manual_proxy = if normalized_net_mode == "manual" {
         proxy_url
             .map(str::trim)
@@ -1291,6 +1350,9 @@ fn apply_no_window(_cmd: &mut Command) {
 }
 
 fn probe_has_audio(ffprobe: &Path, file: &Path) -> bool {
+    if let Some(summary) = mdm_tools::inspect_container_tracks(file) {
+        return summary.has_audio;
+    }
     let mut cmd = Command::new(ffprobe);
     cmd.args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
         .arg(file);

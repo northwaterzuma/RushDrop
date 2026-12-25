@@ -652,11 +652,12 @@ mod win_reg {
         let mut hkey: HKey = ptr::null_mut();
 
         if enabled {
-            let exe = match exe_path {
+            let raw_exe = match exe_path {
                 Some(p) => p.to_path_buf(),
                 None => std::env::current_exe()
                     .map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?,
             };
+            let exe = super::strip_windows_verbatim_prefix(&raw_exe);
             let cmd = format_autostart_command(&exe, true);
             let data_w = to_wide_nul(&cmd);
             let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;

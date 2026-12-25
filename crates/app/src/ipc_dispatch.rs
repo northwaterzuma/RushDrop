@@ -459,6 +459,7 @@ impl RustCatchDesktopApp {
             "ui.show" => {
                 self.pending_show_window = true;
                 self.pending_hide_window = false;
+                self.startup_hide_frames_remaining = 0;
                 self.hidden_to_tray = false;
                 (
                     IpcResponse::ok(serde_json::json!({ "hidden_to_tray": false, "shown": true })),

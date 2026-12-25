@@ -18,13 +18,13 @@
 
 ---
 
-## 下载（v0.7.2）
+## 下载（v0.9.1）
 
 | 平台 | 便携压缩包 | 说明 |
 | --- | --- | --- |
-| **Windows x64** | [下载 `rushdrop-win64-portable.zip`](https://github.com/northwaterzuma/RushDrop/releases/latest) | 内置 GUI、CLI、MCP、Native Host、MV3 扩展及已校验的 LGPL 共享版 FFmpeg + Deno + yt-dlp |
-| **Linux x86_64** | [下载 `rushdrop-linux-x86_64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | 自包含便携包（静态 LGPL FFmpeg + Deno + yt-dlp） |
-| **macOS ARM64** | [下载 `rushdrop-macos-arm64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Apple Silicon 原生便携包（静态 FFmpeg + Deno + yt-dlp） |
+| **Windows x64** | [下载 `rushdrop-win64-portable.zip`](https://github.com/northwaterzuma/RushDrop/releases/latest) | 全能便携包：内置 GUI、CLI、MCP、Native Host、MV3 扩展及已校验的极简无损混流 FFmpeg + QuickJS-ng + 预解包 yt-dlp（另提供 ~6.6 MB 纯原生 `core` 包与 `-bt` 种子版） |
+| **Linux x86_64** | [下载 `rushdrop-linux-x86_64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | 自包含便携包（极简混流 FFmpeg + QuickJS-ng + 预解包 yt-dlp，另提供 `core`、`-bt` 与飞牛 fnOS Docker 镜像） |
+| **macOS ARM64** | [下载 `rushdrop-macos-arm64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Apple Silicon 原生便携包（极简混流 FFmpeg + QuickJS-ng + 预解包 yt-dlp，另提供 `core` 与 `-bt`） |
 
 > **Windows 11 智能应用控制（SAC）说明**：当前开源 Release 尚未进行商业代码签名。下载后可通过 Releases 页的 `SHA256SUMS.txt` 核验完整性，也可自行从源码编译。
 
@@ -52,7 +52,7 @@ Winget v1.6.0 清单随仓维护在 [`packaging/winget/manifests/n/northwaterzum
 
 - **原生轻量**：纯 Rust + `egui`/`eframe`，不内嵌 Chromium / Electron，Windows 实测常驻内存约 `113 MB`，启动即开。
 - **高速多段引擎**：HTTP/HTTPS `206 / 200 / 416` 严格校验、`4 MiB` 动态尾部切分、原子断点续传、全局限速、FTP/FTPS 断点下载。
-- **视频悬浮条与流媒体管线**：Chrome/Edge MV3 扩展自动嗅探 `.m3u8`/`.mpd`/直链视频并透传 `Referer`，点击悬浮条可选分辨率；内置 `yt-dlp + Deno + FFmpeg`（仅做 `-c copy` 无损封装，不重编码），遇 SSL EOF/403 自动切换 `--impersonate chrome` 重试。
+- **视频悬浮条与流媒体管线**：Chrome/Edge/Firefox 扩展自动嗅探 `.m3u8`/`.mpd`/直链视频并透传 `Referer`，点击悬浮条可选分辨率；内置预解包 `yt-dlp + QuickJS-ng + 极简 FFmpeg`（仅做 `-c copy` 无损混流，不重编码），遇 SSL EOF/403 自动切换 `--impersonate chrome` 重试。
 - **SOCKS5 远程 DNS 防污染**：填写 `socks5://` 时自动升级为 **`socks5h://`**，避免国内本地 DNS 污染导致测通成功但下载墙外视频失败；绝不静默回退直连（`direct_fallback=false`）。
 - **远程 ZIP 预览与挑文件**：仅通过 HTTP Range 拉取远程 ZIP/ZIP64 目录结构，按需提取单个文件。
 - **站点抓取与周期同步**：受限深度静态站点抓取、ETag 增量同步与完成后动作（通知/开目录/可取消关机倒计时）。

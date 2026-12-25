@@ -131,3 +131,71 @@ fn ui_show_hide_ipc_and_launch_at_startup_persist_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn start_minimized_enforces_visible_false_across_first_two_frames_and_stops_repainting() {
+    let mut app = RustCatchDesktopApp::default();
+    app.configure_start_minimized(true);
+    assert!(app.hidden_to_tray);
+    assert_eq!(app.startup_hide_frames_remaining, 2);
+
+    let ctx = eframe::egui::Context::default();
+
+    // Frame 1: must emit Visible(false) so eframe's post_rendering `window.set_visible(true)` is overridden.
+    let out1 = ctx.run(Default::default(), |c| {
+        app.sync_viewport_visibility(c);
+    });
+    let root_cmds1 = &out1.viewport_output[&eframe::egui::ViewportId::ROOT].commands;
+    assert!(
+        root_cmds1.contains(&eframe::egui::ViewportCommand::Visible(false)),
+        "frame 1 must emit Visible(false), got {:?}",
+        root_cmds1
+    );
+    assert_eq!(app.startup_hide_frames_remaining, 1);
+    assert!(app.hidden_to_tray);
+
+    // Frame 2: re-asserts Visible(false) after eframe has consumed `is_first_frame`, then drops to 0.
+    let out2 = ctx.run(Default::default(), |c| {
+        app.sync_viewport_visibility(c);
+    });
+    let root_cmds2 = &out2.viewport_output[&eframe::egui::ViewportId::ROOT].commands;
+    assert!(
+        root_cmds2.contains(&eframe::egui::ViewportCommand::Visible(false)),
+        "frame 2 must emit Visible(false), got {:?}",
+        root_cmds2
+    );
+    assert_eq!(app.startup_hide_frames_remaining, 0);
+    assert!(app.hidden_to_tray);
+
+    // Frame 3: idle, no redundant viewport commands emitted.
+    let out3 = ctx.run(Default::default(), |c| {
+        app.sync_viewport_visibility(c);
+    });
+    let root_cmds3 = &out3.viewport_output[&eframe::egui::ViewportId::ROOT].commands;
+    assert!(root_cmds3.is_empty(), "frame 3 must be idle, got {:?}", root_cmds3);
+
+    // Explicit `ui.show` immediately cancels any remaining startup hide state.
+    app.configure_start_minimized(true);
+    let show_req = IpcRequest {
+        version: 1,
+        token: String::new(),
+        command: "ui.show".to_string(),
+        args: serde_json::json!({}),
+    };
+    let _ = app.handle_ipc_request(&show_req);
+    assert_eq!(app.startup_hide_frames_remaining, 0);
+    let out_show = ctx.run(Default::default(), |c| {
+        app.sync_viewport_visibility(c);
+    });
+    let show_cmds = &out_show.viewport_output[&eframe::egui::ViewportId::ROOT].commands;
+    assert!(show_cmds.contains(&eframe::egui::ViewportCommand::Visible(true)));
+    assert!(!app.hidden_to_tray);
+}
+
+#[test]
+fn open_external_https_url_rejects_non_https_or_shell_injection_inputs() {
+    assert!(RustCatchDesktopApp::open_external_https_url("http://example.com").is_err());
+    assert!(RustCatchDesktopApp::open_external_https_url("file:///C:/Windows/System32/calc.exe").is_err());
+    assert!(RustCatchDesktopApp::open_external_https_url("cmd /c calc").is_err());
+    assert!(RustCatchDesktopApp::open_external_https_url("https://example.com/a b").is_err());
+}

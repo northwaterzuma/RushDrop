@@ -68,14 +68,22 @@ struct SharedDesktopApp {
 
 impl eframe::App for SharedDesktopApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if self.main_hwnd.load(Ordering::Acquire) == 0 {
-            let hwnd = find_current_thread_window_by_title(MAIN_WINDOW_TITLE);
+        let mut hwnd = self.main_hwnd.load(Ordering::Acquire);
+        if hwnd == 0 {
+            hwnd = find_current_thread_window_by_title(MAIN_WINDOW_TITLE);
             if hwnd != 0 {
                 self.main_hwnd.store(hwnd, Ordering::Release);
             }
         }
-        let mut guard = self.inner.lock().unwrap();
-        guard.update(ctx, frame);
+        let enforce_native_hide = {
+            let mut guard = self.inner.lock().unwrap();
+            let had_startup_hide = guard.startup_hide_frames_remaining > 0;
+            guard.update(ctx, frame);
+            had_startup_hide && guard.hidden_to_tray
+        };
+        if enforce_native_hide && hwnd != 0 {
+            native_hide_window(hwnd);
+        }
     }
 }
 
@@ -131,6 +139,7 @@ fn spawn_background_reactor(
                             TrayEvent::ShowWindow => {
                                 app.pending_show_window = true;
                                 app.pending_hide_window = false;
+                                app.startup_hide_frames_remaining = 0;
                                 app.hidden_to_tray = false;
                             }
                             TrayEvent::StartQueue => app.apply_action(AppAction::StartQueue),
@@ -257,6 +266,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
             app.ensure_official_browser_bridge_registered();
+            app.ensure_autostart_registered_if_enabled();
             let _ = app.sync_bundled_extension_to_stable_dir();
             let effective_cjk =
                 app.use_system_cjk_font || mdm_app::fonts::env_requests_system_cjk_font();
@@ -276,7 +286,7 @@ fn main() -> eframe::Result<()> {
 
             app.worker.set_wake_callback(Arc::clone(&wake_cb));
             app.attach_system_tray(Some(Arc::clone(&wake_cb)));
-            app.hidden_to_tray = start_minimized;
+            app.configure_start_minimized(start_minimized);
             if let Err(err) =
                 app.attach_ipc_server(&data_dir, &log_dir, Some(Arc::clone(&wake_cb)))
             {

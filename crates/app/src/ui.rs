@@ -209,6 +209,7 @@ pub struct RustCatchDesktopApp {
     pub force_quit: bool,
     pub pending_show_window: bool,
     pub pending_hide_window: bool,
+    pub startup_hide_frames_remaining: u8,
     pub tray_handle: Option<crate::tray::SystemTrayHandle>,
     pub tray_rx: Option<Receiver<crate::tray::TrayEvent>>,
     pub last_tray_tip: String,
@@ -355,6 +356,7 @@ impl Default for RustCatchDesktopApp {
             force_quit: false,
             pending_show_window: false,
             pending_hide_window: false,
+            startup_hide_frames_remaining: 0,
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
@@ -621,6 +623,7 @@ impl RustCatchDesktopApp {
             force_quit: false,
             pending_show_window: false,
             pending_hide_window: false,
+            startup_hide_frames_remaining: 0,
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
@@ -1997,6 +2000,7 @@ impl RustCatchDesktopApp {
         self.pending_prompt_source = source_label.map(str::to_string);
         self.pending_show_window = true;
         self.pending_hide_window = false;
+        self.startup_hide_frames_remaining = 0;
         self.hidden_to_tray = false;
         self.status_message = format!(
             "已从{}捕获下载请求，请确认信息",
@@ -2108,6 +2112,94 @@ impl RustCatchDesktopApp {
         } else {
             self.browser_integration_status =
                 Some((true, format!("已打开固定扩展目录: {}", path.display())));
+        }
+    }
+
+    /// Configures `--start-minimized` startup state so the root window stays hidden in the
+    /// system tray even after `eframe 0.29`'s unconditional `post_rendering -> set_visible(true)`
+    /// at the end of frame 1.
+    pub fn configure_start_minimized(&mut self, minimized: bool) {
+        if minimized {
+            self.hidden_to_tray = true;
+            self.pending_show_window = false;
+            self.pending_hide_window = true;
+            self.startup_hide_frames_remaining = 2;
+        } else {
+            self.hidden_to_tray = false;
+            self.pending_hide_window = false;
+            self.startup_hide_frames_remaining = 0;
+        }
+    }
+
+    /// Reconciles show/hide viewport commands on each `egui` pass.
+    pub fn sync_viewport_visibility(&mut self, ctx: &eframe::egui::Context) {
+        if self.pending_show_window {
+            self.pending_show_window = false;
+            self.pending_hide_window = false;
+            self.startup_hide_frames_remaining = 0;
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+        } else if self.startup_hide_frames_remaining > 0 {
+            self.startup_hide_frames_remaining -= 1;
+            self.pending_hide_window = false;
+            self.hidden_to_tray = true;
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+            if self.startup_hide_frames_remaining > 0 {
+                ctx.request_repaint();
+            }
+        } else if self.pending_hide_window {
+            self.pending_hide_window = false;
+            self.hidden_to_tray = true;
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    /// Idempotently refreshes the OS autostart entry (`"<current_exe>" --start-minimized`)
+    /// when `launch_at_startup` is persisted, self-healing portable folder moves/upgrades.
+    pub fn ensure_autostart_registered_if_enabled(&mut self) {
+        if !self.launch_at_startup || crate::autostart::registry_writes_disabled() {
+            return;
+        }
+        if let Err(err) = crate::autostart::apply_os_autostart(true) {
+            self.log_store.append_daemon("error", "autostart", &err);
+        }
+    }
+
+    /// Opens an `https://` URL in the user's default system browser without shell interpolation.
+    pub fn open_external_https_url(url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://")
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("仅允许打开安全的 https:// 链接".to_string());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", trimmed])
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(trimmed)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(trimmed)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
     }
 

@@ -113,7 +113,9 @@ fn test_ytdlp_command_uses_locked_paths_and_no_shell_injection() {
     assert!(spec.args.contains(&"--js-runtimes".to_string()));
     assert!(spec.args.iter().any(|arg| arg.starts_with("deno:")));
     assert!(spec.args.contains(&"--no-exec".to_string()));
-    assert!(spec.args.contains(&"--keep-video".to_string()));
+    // Never pass --keep-video: yt-dlp FFmpegMergerPP natively deletes intermediate video/audio
+    // stream files only after a verified exit-0 merge, preventing 3-file leftovers on disk.
+    assert!(!spec.args.contains(&"--keep-video".to_string()));
     // fragment concurrency clamped
     assert!(spec.args.contains(&"8".to_string()));
     assert!(!spec.args.contains(&"99".to_string()));

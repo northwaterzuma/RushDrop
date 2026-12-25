@@ -18,13 +18,13 @@
 
 ---
 
-## Download (v0.7.2)
+## Download (v0.9.1)
 
 | Platform | Portable Bundle | Notes |
 | --- | --- | --- |
-| **Windows x64** | [Download `rushdrop-win64-portable.zip`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Includes GUI, CLI, MCP, Native Host, MV3 extension & verified LGPL shared FFmpeg + Deno + yt-dlp |
-| **Linux x86_64** | [Download `rushdrop-linux-x86_64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Self-contained bundle with static LGPL FFmpeg, Deno & yt-dlp |
-| **macOS ARM64** | [Download `rushdrop-macos-arm64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Apple Silicon native bundle with static FFmpeg, Deno & yt-dlp |
+| **Windows x64** | [Download `rushdrop-win64-portable.zip`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Full bundle: GUI, CLI, MCP, Native Host, MV3 extension, minimal remux FFmpeg + QuickJS-ng + pre-unpacked yt-dlp (also available: lightweight `rushdrop-win64-core.zip` & `-bt` BitTorrent edition) |
+| **Linux x86_64** | [Download `rushdrop-linux-x86_64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Self-contained bundle with minimal remux FFmpeg, QuickJS-ng & pre-unpacked yt-dlp (plus `core`, `-bt`, and fnOS NAS Docker image) |
+| **macOS ARM64** | [Download `rushdrop-macos-arm64-portable.tar.gz`](https://github.com/northwaterzuma/RushDrop/releases/latest) | Apple Silicon native bundle with minimal remux FFmpeg, QuickJS-ng & pre-unpacked yt-dlp (plus `core` & `-bt`) |
 
 > **Windows 11 Smart App Control (SAC) notice**: Open-source release binaries are currently unsigned. You can inspect all SHA-256 digests in `SHA256SUMS.txt` on the Releases page or build from source.
 

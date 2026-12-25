@@ -38,17 +38,7 @@ impl eframe::App for RustCatchDesktopApp {
                 }
             }
         }
-        if self.pending_show_window {
-            self.pending_show_window = false;
-            self.hidden_to_tray = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        } else if self.pending_hide_window {
-            self.pending_hide_window = false;
-            self.hidden_to_tray = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
+        self.sync_viewport_visibility(ctx);
         if ctx.input(|i| i.viewport().close_requested())
             && self.close_to_tray
             && !self.force_quit
@@ -2119,22 +2109,68 @@ impl RustCatchDesktopApp {
             }
             UiDialog::About => {
                 let mut close = false;
+                let mut open_url_target: Option<&'static str> = None;
+                let mut copy_url_target: Option<&'static str> = None;
+                const HOMEPAGE_URL: &str = "https://github.com/northwaterzuma/RushDrop";
+                const RELEASES_URL: &str = "https://github.com/northwaterzuma/RushDrop/releases/latest";
                 egui::Window::new("关于 RushDrop")
                     .open(&mut keep_open)
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .resizable(false)
-                    .default_width(420.0)
+                    .default_width(440.0)
                     .show(ctx, |ui| {
-                        ui.heading("RushDrop Download Manager");
-                        ui.label("Rust + egui/eframe 下载管理器原型");
-                        ui.label(
-                            "编译与测试由 GitHub Actions 执行；GUI 真机行为仍按 needs_env 记录。",
-                        );
-                        if ui.button("关闭").clicked() {
-                            close = true;
-                        }
+                        ui.heading(format!(
+                            "RushDrop Download Manager v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "当前版本: v{}  |  平台: {}-{}  |  开源协议: GPL-3.0-or-later",
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ));
+                        ui.label("纯 Rust + egui/eframe 原生跨平台高速下载管理器（内置 CLI / MCP 控制面）");
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.strong("官方主页:");
+                            ui.monospace(HOMEPAGE_URL);
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("🌐 访问官方主页").clicked() {
+                                open_url_target = Some(HOMEPAGE_URL);
+                            }
+                            if ui.button("⬇ 检查更新 / 下载最新版").clicked() {
+                                open_url_target = Some(RELEASES_URL);
+                            }
+                            if ui.button("复制主页链接").clicked() {
+                                copy_url_target = Some(HOMEPAGE_URL);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
                     });
+                if let Some(url) = copy_url_target {
+                    ctx.copy_text(url.to_string());
+                    self.status_message = format!("已复制链接到剪贴板: {}", url);
+                }
+                if let Some(url) = open_url_target {
+                    match Self::open_external_https_url(url) {
+                        Ok(()) => {
+                            self.status_message = format!("已在浏览器中打开: {}", url);
+                        }
+                        Err(err) => {
+                            self.status_message = format!("打开浏览器失败: {}", err);
+                        }
+                    }
+                }
                 if close {
                     keep_open = false;
                 }

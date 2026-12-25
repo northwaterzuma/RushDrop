@@ -695,6 +695,57 @@ fn component_path(manifest: &ComponentLockManifest, root: &Path, id: &str) -> Op
         .map(|relative| root.join(relative))
 }
 
+fn expand_single_format_selector(fid: &str, max_height: Option<u32>) -> String {
+    if let Some(aid) = fid.strip_prefix("bili-audio-") {
+        let clean_aid = aid.trim();
+        if !clean_aid.is_empty() && clean_aid.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("{clean_aid}/ba/b");
+        }
+        return "ba/b".to_string();
+    }
+    if let Some(rest) = fid.strip_prefix("bili-")
+        && let Some((qn_str, cid_str)) = rest.split_once('-')
+        && let (Ok(qn), Ok(codecid)) = (qn_str.parse::<u32>(), cid_str.parse::<u32>())
+    {
+        let inferred_h = max_height.unwrap_or(match qn {
+            127 => 4320,
+            120 | 125 | 126 => 2160,
+            80 | 112 | 116 => 1080,
+            64 | 74 => 720,
+            32 => 480,
+            16 => 360,
+            _ => 1080,
+        });
+        let stream_id = 30000u32.saturating_add(qn);
+        let vcodec_pref = match codecid {
+            7 => Some("avc"),
+            12 => Some("hev"),
+            13 => Some("av01"),
+            _ => None,
+        };
+        return match vcodec_pref {
+            Some(vc) => format!(
+                "{stream_id}+ba/bv*[height<={inferred_h}][vcodec^={vc}]+ba/bv*[height<={inferred_h}]+ba/b[height<={inferred_h}]/bv*+ba/b"
+            ),
+            None => format!(
+                "{stream_id}+ba/bv*[height<={inferred_h}]+ba/b[height<={inferred_h}]/bv*+ba/b"
+            ),
+        };
+    }
+    if let Some(rest) = fid.strip_prefix("hls-") {
+        if let Some((h_part, _)) = rest.split_once("p-")
+            && let Ok(h) = h_part.parse::<u32>()
+            && h >= 144
+        {
+            return format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b");
+        }
+        if rest.bytes().all(|b| b.is_ascii_digit()) {
+            return "bv*+ba/b".to_string();
+        }
+    }
+    format!("{fid}+ba/{fid}")
+}
+
 pub fn format_expr(intent: Option<&MediaIntent>) -> String {
     let Some(intent) = intent else {
         return "bv*+ba/b".to_string();
@@ -706,17 +757,22 @@ pub fn format_expr(intent: Option<&MediaIntent>) -> String {
         .filter(|s| {
             !s.is_empty()
                 && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
         })
         .map(str::to_string)
         .collect();
     if !clean_ids.is_empty() {
         return match intent.kind {
-            MediaKind::AudioOnly => clean_ids.join("+"),
+            MediaKind::AudioOnly => {
+                if clean_ids.len() == 1 && clean_ids[0].starts_with("bili-audio-") {
+                    expand_single_format_selector(&clean_ids[0], intent.max_height)
+                } else {
+                    clean_ids.join("+")
+                }
+            }
             MediaKind::VideoOnly => clean_ids.join("+"),
             _ if clean_ids.len() == 1 => {
-                let fid = &clean_ids[0];
-                format!("{}+ba/{}", fid, fid)
+                expand_single_format_selector(&clean_ids[0], intent.max_height)
             }
             _ => clean_ids.join("+"),
         };
@@ -1256,11 +1312,36 @@ fn probe_media_formats_with_locked_ytdlp(
     parse_ytdlp_formats_json(&json_line)
 }
 
+fn is_known_media_or_temp_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "webm"
+            | "mkv"
+            | "mov"
+            | "m4a"
+            | "m4v"
+            | "m4s"
+            | "mp3"
+            | "aac"
+            | "flac"
+            | "opus"
+            | "ogg"
+            | "wav"
+            | "flv"
+            | "ts"
+            | "avi"
+            | "bin"
+            | "part"
+            | "ytdl"
+    )
+}
+
 fn output_stem(file_name_hint: &str) -> &str {
     file_name_hint
         .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && is_known_media_or_temp_ext(ext))
         .map(|(stem, _)| stem)
-        .filter(|stem| !stem.is_empty())
         .unwrap_or(file_name_hint)
 }
 
@@ -1273,28 +1354,26 @@ fn resolve_output_dir(requested: Option<&str>, root: &Path) -> PathBuf {
 }
 
 fn output_template(request: &StartRequest, out_dir: &Path) -> String {
-    format!(
-        "{}.%(ext)s",
-        out_dir
-            .join(output_stem(&request.file_name_hint))
-            .to_string_lossy()
-    )
+    let raw_base = out_dir.join(output_stem(&request.file_name_hint));
+    let escaped_base = raw_base.to_string_lossy().replace('%', "%%");
+    format!("{}.%(ext)s", escaped_base)
 }
 
-/// yt-dlp fragment files look like `<stem>.f399.mp4` or `<stem>.f251-7.webm`; merged output keeps `<stem>.<ext>`.
+/// yt-dlp intermediate track files look like `<stem>.f399.mp4`, `<stem>.f251-drc.webm`,
+/// `<stem>.fdash_h264-1080p.mp4`, or `<stem>.fhls-audio.m4a`; merged output keeps `<stem>.<ext>`.
 fn is_fragment(name: &str, stem: &str) -> bool {
     let prefix = format!("{}.f", stem);
     let Some(rest) = name.strip_prefix(&prefix) else {
         return false;
     };
-    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    let Some((format_id, ext)) = rest.rsplit_once('.') else {
         return false;
-    }
-    let id_len = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .count();
-    id_len > 0 && rest[id_len..].starts_with('.')
+    };
+    !format_id.is_empty()
+        && is_known_media_or_temp_ext(ext)
+        && format_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
 }
 
 fn read_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
@@ -2986,9 +3065,38 @@ mod tests {
         assert!(is_fragment("youtube_x.f251.webm", "youtube_x"));
         assert!(is_fragment("youtube_x.f251-7.webm", "youtube_x"));
         assert!(is_fragment("youtube_x.f251-drc.webm", "youtube_x"));
+        // Non-digit format IDs (Facebook/Twitter/HLS/DASH/Bilibili) must also be detected as intermediate streams
+        assert!(is_fragment("video_x.fdash_h264-1080p.mp4", "video_x"));
+        assert!(is_fragment("video_x.fhls-audio-128000.m4a", "video_x"));
+        assert!(is_fragment("video_x.fhd.mp4", "video_x"));
+        assert!(is_fragment("video_x.f137.1.mp4", "video_x"));
         assert!(!is_fragment("youtube_x.webm", "youtube_x"));
         assert!(!is_fragment("youtube_x.mp4", "youtube_x"));
+        assert!(!is_fragment("youtube_x.flac", "youtube_x"));
+        assert!(!is_fragment("youtube_x.flv", "youtube_x"));
         assert!(!is_fragment("other.f399.mp4", "youtube_x"));
+        assert_eq!(output_stem("Release v1.2"), "Release v1.2");
+        assert_eq!(output_stem("Release v1.2.mp4"), "Release v1.2");
+    }
+
+    #[test]
+    fn synthetic_native_probe_format_ids_translate_to_valid_ytdlp_selectors() {
+        let mut intent = crate::ui::default_media_intent();
+        intent.selected_format_ids = vec!["bili-80-7".to_string()];
+        let expr = format_expr(Some(&intent));
+        assert!(expr.starts_with("30080+ba/"), "expr={}", expr);
+        assert!(expr.contains("vcodec^=avc"), "expr={}", expr);
+
+        intent.kind = MediaKind::AudioOnly;
+        intent.selected_format_ids = vec!["bili-audio-30280".to_string()];
+        assert_eq!(format_expr(Some(&intent)), "30280/ba/b");
+
+        intent.kind = crate::ui::default_media_intent().kind;
+        intent.selected_format_ids = vec!["hls-720p-1".to_string()];
+        assert_eq!(
+            format_expr(Some(&intent)),
+            "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
+        );
     }
 
     #[test]

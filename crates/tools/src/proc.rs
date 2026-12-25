@@ -170,7 +170,6 @@ pub fn build_ytdlp_command_with_options(
         "--progress-template".to_string(),
         "download:RCPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s".to_string(),
         "--no-exec".to_string(),
-        "--keep-video".to_string(), // Preserve merge inputs until Rust verifies final output
         "--concurrent-fragments".to_string(),
         fragment_concurrency.clamp(1, 8).to_string(),
         "--ffmpeg-location".to_string(),

@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
 PackageIdentifier: northwaterzuma.RushDrop
-PackageVersion: 0.9.3
+PackageVersion: 0.9.4
 PackageLocale: zh-CN
 Publisher: northwaterzuma
 PublisherUrl: https://github.com/northwaterzuma/RushDrop
@@ -10,7 +10,7 @@ PackageUrl: https://github.com/northwaterzuma/RushDrop
 License: GPL-3.0-or-later
 LicenseUrl: https://github.com/northwaterzuma/RushDrop/blob/main/LICENSE
 ShortDescription: 纯 Rust + egui 原生跨平台高速下载管理器，支持视频悬浮条与 AI Agent CLI/MCP
-ReleaseNotesUrl: https://github.com/northwaterzuma/RushDrop/releases/tag/v0.9.3
+ReleaseNotesUrl: https://github.com/northwaterzuma/RushDrop/releases/tag/v0.9.4
 Tags:
   - 下载器
   - 下载管理

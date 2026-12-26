@@ -294,6 +294,17 @@ impl NativeHostSession {
                     args.insert(key.to_string(), val.clone());
                 }
             }
+            if let Some(audio_url) = p
+                .get("audio_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            {
+                args.insert(
+                    "audio_url".to_string(),
+                    serde_json::Value::String(audio_url.to_string()),
+                );
+            }
             let referer = p
                 .get("referer")
                 .and_then(|v| v.as_str())

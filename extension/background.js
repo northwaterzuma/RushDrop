@@ -15,6 +15,8 @@ const MAX_REFERER_TRACK = 500;
 
 const tabNavEpoch = new Map(); // tabId -> nav_epoch integer
 const tabMediaCandidates = new Map(); // tabId -> Map<url, candidate>
+const tabDashTracks = new Map(); // tabId -> { videos: Map<url, track>, audios: Map<url, track> }
+const MAX_DASH_TRACKS_PER_ROLE = 40;
 const requestRefererById = new Map(); // requestId -> referer string
 let autoInterceptEnabled = true;
 
@@ -42,6 +44,7 @@ function bumpNavEpoch(tabId) {
   const next = getNavEpoch(tabId) + 1;
   tabNavEpoch.set(tabId, next);
   tabMediaCandidates.delete(tabId);
+  tabDashTracks.delete(tabId);
   return next;
 }
 
@@ -291,9 +294,75 @@ function isDirectNonBlobHttpUrl(rawUrl) {
 
 function getContentLength(headers) {
   if (!Array.isArray(headers)) return 0;
+  // 206 Partial Content 分片响应的 Content-Length 仅代表单段大小，需优先从 Content-Range 读取总字节数。
+  const cr = headers.find((h) => h.name && h.name.toLowerCase() === "content-range");
+  if (cr && cr.value) {
+    const m = String(cr.value).trim().match(/^bytes\s+(?:\d+-\d+|\*)\/(\d+)$/i);
+    if (m) {
+      const total = parseInt(m[1], 10);
+      if (Number.isFinite(total) && total > 0) return total;
+    }
+  }
   const cl = headers.find((h) => h.name && h.name.toLowerCase() === "content-length");
   const n = cl && cl.value ? parseInt(String(cl.value).trim(), 10) : 0;
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function classifySplitDashTrackUrl(rawUrl, headers) {
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (_) {
+    return null;
+  }
+  const host = (parsed.hostname || "").toLowerCase();
+  if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) return null;
+  if (isLiveCamOrAdStreamUrl(parsed)) return null;
+  if (parsed.searchParams.has("bytestart") || parsed.searchParams.has("byteend")) return null;
+  const pathname = parsed.pathname || "";
+  const m = pathname.match(/\/media-(video|audio)-([a-z0-9_-]+)(?:$|[/?])/i);
+  if (!m) return null;
+  const role = m[1].toLowerCase() === "video" ? "video" : "audio";
+  const codecHint = m[2].toLowerCase();
+  const prefix = pathname.slice(0, m.index);
+  const segs = prefix.split("/").filter(Boolean);
+  const lastSeg = segs.length > 0 ? segs[segs.length - 1] : "";
+  const assetGroupKey = lastSeg.length >= 8 ? lastSeg : null;
+  return {
+    role,
+    codecHint,
+    assetGroupKey,
+    contentLength: getContentLength(headers)
+  };
+}
+
+function recordSplitDashTrack(tabId, details, reqReferer) {
+  const info = classifySplitDashTrackUrl(details.url, details.responseHeaders);
+  if (!info) return;
+  let bucket = tabDashTracks.get(tabId);
+  if (!bucket) {
+    bucket = { videos: new Map(), audios: new Map() };
+    tabDashTracks.set(tabId, bucket);
+  }
+  const targetMap = info.role === "video" ? bucket.videos : bucket.audios;
+  if (!targetMap.has(details.url) && targetMap.size >= MAX_DASH_TRACKS_PER_ROLE) {
+    const oldestKey = targetMap.keys().next().value;
+    if (oldestKey !== undefined) targetMap.delete(oldestKey);
+  }
+  targetMap.set(details.url, {
+    url: details.url,
+    role: info.role,
+    codecHint: info.codecHint,
+    assetGroupKey: info.assetGroupKey,
+    contentLength: info.contentLength,
+    referer: reqReferer,
+    frameId: typeof details.frameId === "number" ? details.frameId : 0,
+    navEpoch: getNavEpoch(tabId),
+    ts: Date.now()
+  });
 }
 
 function isAdOrChunkVideo(parsed, contentLength) {
@@ -570,13 +639,16 @@ async function sendDirectTaskToCore(
   kind = "direct_http",
   promptDialog = true,
   qualityOpts = null,
-  referer = null
+  referer = null,
+  audioUrl = null
 ) {
   const rid = nativeClient.nextId("task");
   const ok = await nativeClient.ensureConnected();
   if (!ok) {
     return { ok: false, error: nativeClient.lastError || "Native host disconnected" };
   }
+  const isDashPair =
+    kind === "dash_pair" && typeof audioUrl === "string" && /^https?:\/\//i.test(audioUrl.trim());
   const source =
     kind === "page_url"
       ? { kind: "page_url", url, page_url: pageUrl || url, platform_media_id: null }
@@ -601,14 +673,26 @@ async function sendDirectTaskToCore(
     media_intent: null,
     prompt_dialog: Boolean(promptDialog)
   };
+  if (isDashPair) {
+    payload.audio_url = audioUrl.trim();
+  }
   if (referer && typeof referer === "string" && referer.trim()) {
     payload.referer = referer.trim();
   }
   if (qualityOpts && typeof qualityOpts === "object") {
-    if (qualityOpts.maxHeight) payload.max_height = Number(qualityOpts.maxHeight);
-    if (qualityOpts.formatId) payload.format_id = String(qualityOpts.formatId);
-    if (qualityOpts.audioOnly) payload.audio_only = true;
-    if (qualityOpts.qualityLabel) payload.quality_label = String(qualityOpts.qualityLabel);
+    if (isDashPair) {
+      if (qualityOpts.audioOnly) payload.audio_only = true;
+      if (qualityOpts.qualityLabel) payload.quality_label = String(qualityOpts.qualityLabel);
+    } else if (kind === "direct_http") {
+      // 单文件直链不透传 max_height / format_id，避免内核因显式分辨率参数误路由到 yt-dlp。
+      if (qualityOpts.audioOnly) payload.audio_only = true;
+      if (qualityOpts.qualityLabel) payload.quality_label = String(qualityOpts.qualityLabel);
+    } else {
+      if (qualityOpts.maxHeight) payload.max_height = Number(qualityOpts.maxHeight);
+      if (qualityOpts.formatId) payload.format_id = String(qualityOpts.formatId);
+      if (qualityOpts.audioOnly) payload.audio_only = true;
+      if (qualityOpts.qualityLabel) payload.quality_label = String(qualityOpts.qualityLabel);
+    }
   }
   const resp = await nativeClient.send({
     version: 1,
@@ -904,6 +988,102 @@ export function pickBestSniffedMedia(tabId, opts = null) {
   return best;
 }
 
+export function pickBestPairedDashMedia(tabId, opts = null) {
+  if (tabId == null || !tabDashTracks.has(tabId)) return null;
+  const epoch = getNavEpoch(tabId);
+  const bucket = tabDashTracks.get(tabId);
+  const videos = Array.from(bucket.videos.values()).filter((c) => c.navEpoch === epoch);
+  const audios = Array.from(bucket.audios.values()).filter((c) => c.navEpoch === epoch);
+  // 必须同时具备视频轨与音频轨才返回合流任务，绝不单独输出无声视频轨。
+  if (videos.length === 0 || audios.length === 0) return null;
+
+  const playStartedAt =
+    opts && Number.isFinite(Number(opts.playStartedAt)) && Number(opts.playStartedAt) > 0
+      ? Number(opts.playStartedAt)
+      : null;
+  let videoPool = videos;
+  let narrowed = false;
+  if (playStartedAt !== null) {
+    const windowVideos = videos.filter((c) => Number(c.ts || 0) >= playStartedAt - 2500);
+    if (windowVideos.length > 0) {
+      videoPool = windowVideos;
+      narrowed = true;
+    }
+  }
+
+  let bestVideo = null;
+  for (const cand of videoPool) {
+    if (!bestVideo) {
+      bestVideo = cand;
+      continue;
+    }
+    const candSize = Number(cand.contentLength || 0);
+    const bestSize = Number(bestVideo.contentLength || 0);
+    const candAvc = String(cand.codecHint || "").includes("avc1") ? 1 : 0;
+    const bestAvc = String(bestVideo.codecHint || "").includes("avc1") ? 1 : 0;
+    if (narrowed) {
+      const candDist = Math.abs(Number(cand.ts || 0) - playStartedAt);
+      const bestDist = Math.abs(Number(bestVideo.ts || 0) - playStartedAt);
+      if (candDist + 1500 < bestDist) {
+        bestVideo = cand;
+      } else if (Math.abs(candDist - bestDist) <= 1500) {
+        if (candSize > bestSize || (candSize === bestSize && candAvc > bestAvc)) {
+          bestVideo = cand;
+        }
+      }
+    } else {
+      const tsDiff = Number(cand.ts || 0) - Number(bestVideo.ts || 0);
+      if (tsDiff > 2000) {
+        bestVideo = cand;
+      } else if (Math.abs(tsDiff) <= 2000) {
+        if (candSize > bestSize || (candSize === bestSize && candAvc > bestAvc)) {
+          bestVideo = cand;
+        }
+      }
+    }
+  }
+  if (!bestVideo) return null;
+
+  let bestAudio = null;
+  if (bestVideo.assetGroupKey) {
+    const sameGroup = audios.filter((a) => a.assetGroupKey === bestVideo.assetGroupKey);
+    for (const a of sameGroup) {
+      if (!bestAudio) {
+        bestAudio = a;
+        continue;
+      }
+      const aSize = Number(a.contentLength || 0);
+      const bSize = Number(bestAudio.contentLength || 0);
+      const aDist = Math.abs(Number(a.ts || 0) - Number(bestVideo.ts || 0));
+      const bDist = Math.abs(Number(bestAudio.ts || 0) - Number(bestVideo.ts || 0));
+      if (aSize > bSize || (aSize === bSize && aDist < bDist)) {
+        bestAudio = a;
+      }
+    }
+  }
+  if (!bestAudio) {
+    let bestDist = Infinity;
+    for (const a of audios) {
+      const dist = Math.abs(Number(a.ts || 0) - Number(bestVideo.ts || 0));
+      if (dist <= 15000 && dist < bestDist) {
+        bestDist = dist;
+        bestAudio = a;
+      }
+    }
+  }
+  if (!bestAudio) return null;
+
+  return {
+    url: bestVideo.url,
+    audioUrl: bestAudio.url,
+    kind: "dash_pair",
+    filename: "dash_pair.mp4",
+    referer: bestVideo.referer || bestAudio.referer || null,
+    contentLength: Number(bestVideo.contentLength || 0) + Number(bestAudio.contentLength || 0),
+    ts: Math.max(Number(bestVideo.ts || 0), Number(bestAudio.ts || 0))
+  };
+}
+
 function isDouyinUrl(rawUrl) {
   if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
     return false;
@@ -935,19 +1115,54 @@ export function resolveDownloadTargetForMessage(msg, tabId, tabUrl, tabTitle = "
   const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
   const cardVideoUrl =
     rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
-  // Douyin detail API enforces dynamic a_bogus signing (403 even with cookies); prefer the live direct stream
-  // already attached to the clicked <video>/<source> element to bypass 403 and prevent cross-video mismatches.
-  if (isDouyinUrl(rawPageUrl) && isDirectNonBlobHttpUrl(msg.srcUrl)) {
+  // Douyin detail API enforces dynamic a_bogus signing (403 even with cookies); prefer direct streams or
+  // paired MSE DASH tracks already captured in this tab before ever falling back to page_url (yt-dlp).
+  if (isDouyinUrl(rawPageUrl)) {
     const dyId = extractDouyinIdFromUrl(cardVideoUrl || rawPageUrl);
-    return {
-      ok: true,
-      targetUrl: msg.srcUrl,
-      kind: "direct_http",
-      hint: dyId
+    const dyHint = (fallbackUrl) =>
+      dyId
         ? `douyin_${dyId}.mp4`
-        : filenameFromTitle(pageTitle, "mp4") || filenameFromUrl(msg.srcUrl, "mp4"),
-      referer: "https://www.douyin.com/"
-    };
+        : filenameFromTitle(pageTitle, "mp4") || filenameFromUrl(fallbackUrl, "mp4");
+    if (isDirectNonBlobHttpUrl(msg.srcUrl)) {
+      return {
+        ok: true,
+        targetUrl: msg.srcUrl,
+        kind: "direct_http",
+        hint: dyHint(msg.srcUrl),
+        referer: "https://www.douyin.com/"
+      };
+    }
+    if (msg.multiVideoPage && !msg.clickedVideoIsPlaying && msg.anotherVideoIsPlaying) {
+      return {
+        ok: false,
+        userHint: "请先播放该视频再点下载",
+        error: "当前页面存在多个视频，请先点击播放目标视频 1 秒后再点该视频的悬浮条，避免误下其他视频"
+      };
+    }
+    const playOpts = { playStartedAt: msg.videoPlayStartedAt || null };
+    const dySniffed = tabId != null ? pickBestSniffedMedia(tabId, playOpts) : null;
+    if (dySniffed) {
+      const kind =
+        dySniffed.kind === "hls" ? "hls" : dySniffed.kind === "dash" ? "dash" : "direct_http";
+      return {
+        ok: true,
+        targetUrl: dySniffed.url,
+        kind,
+        hint: dyHint(dySniffed.url),
+        referer: "https://www.douyin.com/"
+      };
+    }
+    const dyPair = tabId != null ? pickBestPairedDashMedia(tabId, playOpts) : null;
+    if (dyPair) {
+      return {
+        ok: true,
+        targetUrl: dyPair.url,
+        audioUrl: dyPair.audioUrl,
+        kind: "dash_pair",
+        hint: dyHint(dyPair.url),
+        referer: "https://www.douyin.com/"
+      };
+    }
   }
   if (isCanonicalVideoSitePage(pageUrl)) {
     return { ok: true, targetUrl: pageUrl, kind: "page_url", hint: "", referer: null };
@@ -1042,6 +1257,7 @@ if (typeof chrome !== "undefined" && chrome.tabs) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     tabNavEpoch.delete(tabId);
     tabMediaCandidates.delete(tabId);
+    tabDashTracks.delete(tabId);
   });
 }
 
@@ -1081,7 +1297,10 @@ if (typeof chrome !== "undefined" && chrome.webRequest) {
       const reqReferer = takeRequestReferer(details.requestId) || details.initiator || null;
       if (details.tabId < 0) return;
       const kind = isMediaResourceUrl(details.url, details.responseHeaders);
-      if (!kind) return;
+      if (!kind) {
+        recordSplitDashTrack(details.tabId, details, reqReferer);
+        return;
+      }
       let tabMap = tabMediaCandidates.get(details.tabId);
       if (!tabMap) {
         tabMap = new Map();
@@ -1393,13 +1612,17 @@ async function syncSiteCookiesToCore(pageUrl) {
 if (typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__) {
   globalThis.__RUSHDROP_TEST_HOOK__.background = {
     tabMediaCandidates,
+    tabDashTracks,
     getNavEpoch,
     bumpNavEpoch,
+    getContentLength,
+    classifySplitDashTrackUrl,
     canonicalizeVideoPageUrl,
     isCanonicalVideoSitePage,
     isMediaResourceUrl,
     filenameFromUrl,
     pickBestSniffedMedia,
+    pickBestPairedDashMedia,
     resolveDownloadTargetForMessage
   };
 }
@@ -1418,6 +1641,59 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         const rawProbePageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
         const pageUrl = canonicalizeVideoPageUrl(rawProbePageUrl);
         await maybeAutoSyncSiteCookies(rawProbePageUrl);
+        const tabId = sender.tab ? sender.tab.id : null;
+        if (isDouyinUrl(rawProbePageUrl)) {
+          if (msg.multiVideoPage && !msg.clickedVideoIsPlaying && msg.anotherVideoIsPlaying && !isDirectNonBlobHttpUrl(msg.srcUrl)) {
+            sendResponse({
+              ok: false,
+              noStreamYet: true,
+              error: "当前页面存在多个视频，请先点击播放目标视频 1 秒后再探测"
+            });
+            return;
+          }
+          const playOpts = { playStartedAt: msg.videoPlayStartedAt || null };
+          if (
+            isDirectNonBlobHttpUrl(msg.srcUrl) ||
+            (tabId != null && pickBestSniffedMedia(tabId, playOpts))
+          ) {
+            sendResponse({
+              ok: true,
+              title: (sender.tab && sender.tab.title) || null,
+              cached: true,
+              formats: [
+                {
+                  label: "浏览器当前播放直链 (原画极速)",
+                  format_id: "",
+                  height: null,
+                  is_audio_only: false
+                }
+              ]
+            });
+            return;
+          }
+          if (tabId != null && pickBestPairedDashMedia(tabId, playOpts)) {
+            sendResponse({
+              ok: true,
+              title: (sender.tab && sender.tab.title) || null,
+              cached: true,
+              formats: [
+                {
+                  label: "浏览器 DASH 音视频合流 (原画极速)",
+                  format_id: "",
+                  height: null,
+                  is_audio_only: false
+                },
+                {
+                  label: "仅音频 (原声 M4A)",
+                  format_id: "",
+                  height: null,
+                  is_audio_only: true
+                }
+              ]
+            });
+            return;
+          }
+        }
         const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
         const cardVideoUrl = rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
         let probeUrl = null;
@@ -1479,7 +1755,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           });
           return;
         }
-        const { targetUrl, kind, hint, referer } = resolved;
+        const { targetUrl, kind, hint, referer, audioUrl } = resolved;
         const promptDialog = msg.promptDialog !== false;
         const qualityOpts = {
           maxHeight: msg.maxHeight || null,
@@ -1487,7 +1763,16 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           audioOnly: Boolean(msg.audioOnly),
           qualityLabel: msg.qualityLabel || null
         };
-        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog, qualityOpts, referer);
+        const res = await sendDirectTaskToCore(
+          targetUrl,
+          hint,
+          pageUrl,
+          kind,
+          promptDialog,
+          qualityOpts,
+          referer,
+          audioUrl || null
+        );
         sendResponse(res);
         return;
       }
@@ -1500,6 +1785,10 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
               return diff !== 0 ? diff : (b.ts || 0) - (a.ts || 0);
             })
           : [];
+        const dashPair = tabId != null ? pickBestPairedDashMedia(tabId) : null;
+        if (dashPair) {
+          list.unshift(dashPair);
+        }
         sendResponse({
           connected,
           lastError: nativeClient.lastError,
@@ -1532,13 +1821,52 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           msg.kind || "direct_http",
           true,
           null,
-          msg.referer || msg.pageUrl
+          msg.referer || msg.pageUrl,
+          msg.audioUrl || null
         );
         sendResponse(res);
         return;
       }
       if (msg.type === "send_page_url") {
         await maybeAutoSyncSiteCookies(msg.pageUrl);
+        if (isDouyinUrl(msg.pageUrl) && msg.tabId != null) {
+          const dyId = extractDouyinIdFromUrl(msg.pageUrl);
+          const dyHint = (fallbackUrl) =>
+            dyId
+              ? `douyin_${dyId}.mp4`
+              : filenameFromTitle(msg.title || "", "mp4") || filenameFromUrl(fallbackUrl, "mp4");
+          const sniffed = pickBestSniffedMedia(msg.tabId);
+          if (sniffed) {
+            const kind =
+              sniffed.kind === "hls" ? "hls" : sniffed.kind === "dash" ? "dash" : "direct_http";
+            const res = await sendDirectTaskToCore(
+              sniffed.url,
+              dyHint(sniffed.url),
+              msg.pageUrl,
+              kind,
+              true,
+              null,
+              "https://www.douyin.com/"
+            );
+            sendResponse(res);
+            return;
+          }
+          const pair = pickBestPairedDashMedia(msg.tabId);
+          if (pair) {
+            const res = await sendDirectTaskToCore(
+              pair.url,
+              dyHint(pair.url),
+              msg.pageUrl,
+              "dash_pair",
+              true,
+              null,
+              "https://www.douyin.com/",
+              pair.audioUrl
+            );
+            sendResponse(res);
+            return;
+          }
+        }
         const canonicalPageUrl = canonicalizeVideoPageUrl(msg.pageUrl);
         const res = await sendDirectTaskToCore(canonicalPageUrl, "", canonicalPageUrl, "page_url", true);
         sendResponse(res);

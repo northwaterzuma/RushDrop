@@ -252,6 +252,7 @@ fn test_concurrent_worker_pool_and_cancel_do_not_deadlock() {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            audio_url: None,
             hf_source: None,
             hf_sub_files: Vec::new(),
             hf_token: None,

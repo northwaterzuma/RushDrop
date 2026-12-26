@@ -95,6 +95,14 @@ fn infer_filename_for_url(
     }
 }
 
+fn parse_optional_http_url(args: &serde_json::Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_string)
+}
+
 fn parse_engine_mode(raw: Option<&str>) -> Result<DownloadEngineMode, IpcResponse> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         None | Some("") | Some("auto") => Ok(DownloadEngineMode::Auto),
@@ -938,14 +946,20 @@ impl RustCatchDesktopApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let audio_url = parse_optional_http_url(args, "audio_url");
 
         let yt_identity = extract_youtube_identity(raw_url);
         let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
         let has_explicit_quality =
             max_height.is_some() || format_id.is_some() || audio_only;
         let prelim_routed = select_download_engine(raw_url, None, engine_mode);
-        let media_intent = if media_id.is_some() || has_explicit_quality || prelim_routed == "ytdlp"
-        {
+        let media_intent = if audio_url.is_some() {
+            if audio_only {
+                Some(crate::ui::build_media_intent_from_selection(None, None, true))
+            } else {
+                None
+            }
+        } else if media_id.is_some() || has_explicit_quality || prelim_routed == "ytdlp" {
             Some(crate::ui::build_media_intent_from_selection(
                 max_height,
                 format_id.as_deref(),
@@ -954,8 +968,12 @@ impl RustCatchDesktopApp {
         } else {
             None
         };
-        let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
-        let is_media_site = media_id.is_some() || routed_engine == "ytdlp";
+        let routed_engine = if audio_url.is_some() {
+            "native_dash"
+        } else {
+            select_download_engine(raw_url, media_intent.as_ref(), engine_mode)
+        };
+        let is_media_site = media_id.is_some() || routed_engine == "ytdlp" || routed_engine == "native_dash";
 
         let file_name = args
             .get("filename")
@@ -1017,7 +1035,7 @@ impl RustCatchDesktopApp {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
             }
-        } else if matches!(routed_engine, "native_http" | "native_ftp") {
+        } else if matches!(routed_engine, "native_http" | "native_ftp" | "native_dash") {
             SourceSpec::DirectHttp {
                 url: raw_url.to_string(),
                 page_url: None,
@@ -1067,6 +1085,7 @@ impl RustCatchDesktopApp {
         let task_id = resp.task_id.unwrap_or_default();
         if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
             rec.referer = referer;
+            rec.audio_url = audio_url.clone();
             if let Some(cat) = args
                 .get("category")
                 .and_then(|v| v.as_str())
@@ -1132,6 +1151,7 @@ impl RustCatchDesktopApp {
                         ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
                         ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
                         referer: task.referer.clone(),
+                        audio_url: task.audio_url.clone(),
                         hf_source: task.hf_source.clone(),
                         hf_sub_files: task.hf_sub_files.clone(),
                         hf_token: if task.source_kind == "huggingface" {
@@ -1786,6 +1806,7 @@ impl RustCatchDesktopApp {
                     ytdlp_cookies_file: None,
                     ytdlp_cookies_from_browser: None,
                     referer: None,
+                    audio_url: None,
                     hf_source: task.hf_source.clone(),
                     hf_sub_files: task.hf_sub_files.clone(),
                     hf_token: token,
@@ -2757,6 +2778,7 @@ impl RustCatchDesktopApp {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let audio_url = parse_optional_http_url(args, "audio_url");
         match self.prompt_download_dialog_with_quality(
             raw_url,
             filename_override,
@@ -2768,7 +2790,10 @@ impl RustCatchDesktopApp {
             quality_label,
             referer,
         ) {
-            Ok(data) => IpcResponse::ok(data),
+            Ok(data) => {
+                self.set_pending_audio_url(audio_url.as_deref());
+                IpcResponse::ok(data)
+            }
             Err(err) => err_response(err),
         }
     }

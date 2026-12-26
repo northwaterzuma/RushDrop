@@ -133,6 +133,7 @@ pub struct StartRequest {
     pub ytdlp_cookies_file: Option<String>,
     pub ytdlp_cookies_from_browser: Option<String>,
     pub referer: Option<String>,
+    pub audio_url: Option<String>,
     pub hf_source: Option<HfSourceMeta>,
     pub hf_sub_files: Vec<HfSubFileRecord>,
     pub hf_token: Option<String>,
@@ -1592,6 +1593,10 @@ fn handle_native_http_request(
     {
         cfg.extra_headers
             .insert("Referer".to_string(), r.to_string());
+        cfg.extra_headers.insert(
+            "User-Agent".to_string(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+        );
     }
 
     let net_note = match cfg.effective_proxy_url() {
@@ -2396,6 +2401,22 @@ fn handle_request(
     tokio_rt: &Arc<tokio::runtime::Runtime>,
     cancel_flag: &Arc<AtomicBool>,
 ) {
+    if request
+        .audio_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        handle_native_dash_pair_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
     let engine = select_download_engine(
         &request.page_url,
         request.media_intent.as_ref(),
@@ -3489,6 +3510,433 @@ fn try_bilibili_native_dash_download(
     Ok(final_path)
 }
 
+fn root_domain_for_cookies(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let trimmed = host.strip_prefix("www.").unwrap_or(&host);
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        Some(parts[parts.len() - 2..].join("."))
+    } else if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn handle_native_dash_pair_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "http_native_dash",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Native HTTP paired DASH transfer starting".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let Some(audio_url_str) = request
+        .audio_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_string)
+    else {
+        let err = ErrorDetail {
+            code: ErrorCode::InvalidRequest,
+            message: "缺少有效的 DASH 音频轨 URL".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        };
+        dialogue.finish("failed", Some("InvalidRequest"), Some(&err.message));
+        fail(event_tx, &request.task_id, &request.attempt_id, err);
+        return;
+    };
+
+    let audio_only = request
+        .media_intent
+        .as_ref()
+        .is_some_and(|m| m.kind == MediaKind::AudioOnly);
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    if let Err(err) = std::fs::create_dir_all(&out_dir) {
+        let detail = ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("创建下载目录失败 {}: {}", out_dir.display(), err),
+            retryable: false,
+            retry_after_ms: None,
+        };
+        dialogue.finish("failed", Some("InternalError"), Some(&detail.message));
+        log(event_tx, &request.task_id, detail.message.clone());
+        fail(event_tx, &request.task_id, &request.attempt_id, detail);
+        return;
+    }
+
+    let ffmpeg_fallback = if cfg!(windows) {
+        "components/ffmpeg/ffmpeg.exe"
+    } else {
+        "components/ffmpeg/ffmpeg"
+    };
+    let ffmpeg_bin = if !audio_only {
+        let resolved = load_manifest(&root)
+            .ok()
+            .and_then(|m| component_path(&m, &root, "ffmpeg"))
+            .unwrap_or_else(|| root.join(ffmpeg_fallback));
+        if !resolved.is_file() {
+            let detail = ErrorDetail {
+                code: ErrorCode::ToolUnavailable,
+                message: "当前便携包缺少 ffmpeg，无法合流 DASH 音视频，请使用完整便携版".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("ToolUnavailable"), Some(&detail.message));
+            log(event_tx, &request.task_id, detail.message.clone());
+            fail(event_tx, &request.task_id, &request.attempt_id, detail);
+            return;
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let normalized_net_mode = normalize_network_mode(&request.network_mode);
+    let effective_manual_proxy = if normalized_net_mode == "manual" {
+        request
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_proxy_url_for_remote_dns)
+    } else {
+        None
+    };
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+    );
+    if let Some(r) = request
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        headers.insert("Referer".to_string(), r.to_string());
+    }
+    if let Some(cpath) = request
+        .ytdlp_cookies_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        && let Some(dom) = request
+            .referer
+            .as_deref()
+            .and_then(root_domain_for_cookies)
+            .or_else(|| root_domain_for_cookies(&request.page_url))
+        && let Some(cookie_hdr) = mdm_tools::extract_cookie_header_for_domain(&cpath, &dom)
+    {
+        headers.insert("Cookie".to_string(), cookie_hdr);
+    }
+
+    let stem = output_stem(&request.file_name_hint);
+    let conns = request.max_connections.clamp(4, 8);
+    let temp_v_name = format!("{}.dash_v_{}.m4s", stem, request.attempt_id);
+    let temp_a_name = format!("{}.dash_a_{}.m4a", stem, request.attempt_id);
+    let temp_v_path = out_dir.join(&temp_v_name);
+    let temp_a_path = out_dir.join(&temp_a_name);
+    let cleanup_temps = || {
+        let _ = std::fs::remove_file(&temp_v_path);
+        let _ = std::fs::remove_file(&temp_a_path);
+    };
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启动原生 HTTP DASH {}引擎 (并发连接={}/轨)，保存目录: {}",
+            if audio_only { "仅音频" } else { "双轨合流" },
+            conns,
+            out_dir.display()
+        ),
+    );
+
+    let v_done = Arc::new(AtomicU64::new(0));
+    let a_done = Arc::new(AtomicU64::new(0));
+    let v_total = Arc::new(AtomicU64::new(0));
+    let a_total = Arc::new(AtomicU64::new(0));
+    let v_speed = Arc::new(AtomicU64::new(0));
+    let a_speed = Arc::new(AtomicU64::new(0));
+    let last_emit = Arc::new(Mutex::new(None::<Instant>));
+
+    let make_cfg = |tid_suffix: &str, url: String, hint: String| {
+        let mut cfg = TransferConfig::new(
+            format!("{}-{}", request.task_id, tid_suffix),
+            url,
+            out_dir.to_path_buf(),
+            hint,
+        );
+        cfg.max_connections = conns;
+        cfg.network_mode = normalized_net_mode.clone();
+        cfg.proxy_url = effective_manual_proxy.clone();
+        cfg.extra_headers = headers.clone();
+        cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
+        cfg.compute_sha256 = false;
+        cfg
+    };
+
+    let video_url = if audio_only {
+        None
+    } else {
+        Some(request.page_url.clone())
+    };
+    let dl_res: Result<(Option<PathBuf>, Option<PathBuf>), ErrorDetail> = tokio_rt.block_on(async {
+        let v_fut = async {
+            if let Some(url) = video_url {
+                let cfg = make_cfg("dv", url, temp_v_name.clone());
+                let tx = event_tx.clone();
+                let tid = request.task_id.clone();
+                let aid = request.attempt_id.clone();
+                let (vd, ad, vt, at, vs, as_, le) = (
+                    Arc::clone(&v_done),
+                    Arc::clone(&a_done),
+                    Arc::clone(&v_total),
+                    Arc::clone(&a_total),
+                    Arc::clone(&v_speed),
+                    Arc::clone(&a_speed),
+                    Arc::clone(&last_emit),
+                );
+                let res = execute_http_download(
+                    cfg,
+                    rate_limiter.clone(),
+                    Arc::clone(cancel_flag),
+                    move |p| {
+                        vd.store(p.bytes_received, Ordering::Relaxed);
+                        if let Some(t) = p.total_bytes {
+                            vt.store(t, Ordering::Relaxed);
+                        }
+                        vs.store(p.speed_bps, Ordering::Relaxed);
+                        emit_combined_bili_progress(
+                            &tx, &tid, &aid, &vd, &ad, &vt, &at, &vs, &as_, &le,
+                        );
+                    },
+                    |_| {},
+                )
+                .await?;
+                Ok::<Option<PathBuf>, ErrorDetail>(Some(res.final_path))
+            } else {
+                Ok(None)
+            }
+        };
+        let a_fut = async {
+            let cfg = make_cfg("da", audio_url_str, temp_a_name.clone());
+            let tx = event_tx.clone();
+            let tid = request.task_id.clone();
+            let aid = request.attempt_id.clone();
+            let (vd, ad, vt, at, vs, as_, le) = (
+                Arc::clone(&v_done),
+                Arc::clone(&a_done),
+                Arc::clone(&v_total),
+                Arc::clone(&a_total),
+                Arc::clone(&v_speed),
+                Arc::clone(&a_speed),
+                Arc::clone(&last_emit),
+            );
+            let res = execute_http_download(
+                cfg,
+                rate_limiter.clone(),
+                Arc::clone(cancel_flag),
+                move |p| {
+                    ad.store(p.bytes_received, Ordering::Relaxed);
+                    if let Some(t) = p.total_bytes {
+                        at.store(t, Ordering::Relaxed);
+                    }
+                    as_.store(p.speed_bps, Ordering::Relaxed);
+                    emit_combined_bili_progress(
+                        &tx, &tid, &aid, &vd, &ad, &vt, &at, &vs, &as_, &le,
+                    );
+                },
+                |_| {},
+            )
+            .await?;
+            Ok::<Option<PathBuf>, ErrorDetail>(Some(res.final_path))
+        };
+        let (vr, ar) = tokio::join!(v_fut, a_fut);
+        match (vr, ar) {
+            (Ok(vp), Ok(ap)) => Ok((vp, ap)),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    });
+
+    let (vp_opt, ap_opt) = match dl_res {
+        Ok(pair) => pair,
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            cleanup_temps();
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 HTTP DASH 任务已停止并清理临时轨");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+            return;
+        }
+        Err(err) => {
+            cleanup_temps();
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+            return;
+        }
+    };
+
+    let merge_res: Result<PathBuf, ErrorDetail> = match (vp_opt, ap_opt) {
+        (Some(vp), Some(ap)) => {
+            let ff = ffmpeg_bin.expect("checked above");
+            let target = resolve_unique_output_path(&out_dir, stem, "mp4");
+            let mut cmd = Command::new(&ff);
+            apply_no_window(&mut cmd);
+            cmd.args(["-y", "-loglevel", "error", "-i"])
+                .arg(&vp)
+                .arg("-i")
+                .arg(&ap)
+                .args(["-c", "copy", "-movflags", "+faststart"])
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            match ManagedChild::spawn(&mut cmd) {
+                Ok(mut child) => match child.wait_with_cancel(cancel_flag) {
+                    Ok(ChildWaitOutcome::Exited(st)) if st.success() && target.is_file() => {
+                        cleanup_temps();
+                        Ok(target)
+                    }
+                    Ok(ChildWaitOutcome::Cancelled) => {
+                        cleanup_temps();
+                        let _ = std::fs::remove_file(&target);
+                        Err(ErrorDetail {
+                            code: ErrorCode::Cancelled,
+                            message: "ffmpeg merge cancelled".to_string(),
+                            retryable: true,
+                            retry_after_ms: None,
+                        })
+                    }
+                    Ok(ChildWaitOutcome::Exited(st)) => {
+                        cleanup_temps();
+                        let _ = std::fs::remove_file(&target);
+                        Err(ErrorDetail {
+                            code: ErrorCode::MergeFailed,
+                            message: format!("ffmpeg 合流退出码异常: {}", st),
+                            retryable: false,
+                            retry_after_ms: None,
+                        })
+                    }
+                    Err(e) => {
+                        cleanup_temps();
+                        let _ = std::fs::remove_file(&target);
+                        Err(ErrorDetail {
+                            code: ErrorCode::InternalError,
+                            message: format!("等待 ffmpeg 合流失败: {}", e),
+                            retryable: false,
+                            retry_after_ms: None,
+                        })
+                    }
+                },
+                Err(e) => {
+                    cleanup_temps();
+                    Err(ErrorDetail {
+                        code: ErrorCode::ToolUnavailable,
+                        message: format!("启动 ffmpeg 合流失败: {}", e),
+                        retryable: false,
+                        retry_after_ms: None,
+                    })
+                }
+            }
+        }
+        (None, Some(ap)) => {
+            let target = resolve_unique_output_path(&out_dir, stem, "m4a");
+            match std::fs::rename(&ap, &target) {
+                Ok(()) => {
+                    cleanup_temps();
+                    Ok(target)
+                }
+                Err(e) => {
+                    cleanup_temps();
+                    Err(ErrorDetail {
+                        code: ErrorCode::InternalError,
+                        message: format!("提交 DASH 音频文件失败: {}", e),
+                        retryable: false,
+                        retry_after_ms: None,
+                    })
+                }
+            }
+        }
+        _ => {
+            cleanup_temps();
+            Err(ErrorDetail {
+                code: ErrorCode::FormatUnavailable,
+                message: "未获取到可用 DASH 媒体轨".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            })
+        }
+    };
+
+    match merge_res {
+        Ok(final_path) => {
+            let final_str = final_path.to_string_lossy().to_string();
+            let summary = format!(
+                "原生 HTTP DASH {}完成: {}",
+                if audio_only { "音频下载" } else { "双轨合流" },
+                final_str
+            );
+            log(event_tx, &request.task_id, summary.clone());
+            dialogue.finish("completed", None, Some(&summary));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 HTTP DASH 合流已取消");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3510,6 +3958,7 @@ mod tests {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            audio_url: None,
             hf_source: None,
             hf_sub_files: Vec::new(),
             hf_token: None,
@@ -3559,6 +4008,7 @@ mod tests {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            audio_url: None,
             hf_source: None,
             hf_sub_files: Vec::new(),
             hf_token: None,

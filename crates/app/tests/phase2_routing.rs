@@ -161,6 +161,7 @@ fn test_runner_routes_direct_http_to_native_engine_and_logs_redacted_dialogue() 
         ytdlp_cookies_file: None,
         ytdlp_cookies_from_browser: None,
         referer: None,
+        audio_url: None,
         hf_source: None,
         hf_sub_files: Vec::new(),
         hf_token: None,
@@ -229,6 +230,7 @@ fn test_runner_executes_multiple_native_downloads_concurrently() {
             ytdlp_cookies_file: None,
             ytdlp_cookies_from_browser: None,
             referer: None,
+            audio_url: None,
             hf_source: None,
             hf_sub_files: Vec::new(),
             hf_token: None,
@@ -255,6 +257,120 @@ fn test_runner_executes_multiple_native_downloads_concurrently() {
         let sha = hex::encode(Sha256::digest(std::fs::read(p).unwrap()));
         assert_eq!(sha, expected_sha);
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_ipc_task_add_and_prompt_download_preserve_audio_url() {
+    let dir = temp_dir("rushdrop-p2-dash-ipc");
+    let mut app = mdm_app::RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    app.has_gui_frontend = true;
+
+    let video_url = "https://cdn.example.invalid/obj/group12345678/media-video-avc1";
+    let audio_url = "https://cdn.example.invalid/obj/group12345678/media-audio-und-mp4a";
+
+    let add_req = mdm_app::IpcRequest {
+        version: 1,
+        token: String::new(),
+        command: "task.add".to_string(),
+        args: serde_json::json!({
+            "url": video_url,
+            "audio_url": audio_url,
+            "filename": "sample_dash.mp4",
+            "referer": "https://www.douyin.com/",
+            "start_now": false
+        }),
+    };
+    let (add_resp, _) = app.handle_ipc_request(&add_req);
+    assert!(add_resp.ok, "task.add failed: {:?}", add_resp.error);
+    let data = add_resp.data.unwrap();
+    assert_eq!(data["engine"], "native_dash");
+    let tid = data["task_id"].as_str().unwrap().to_string();
+    let rec = app.coordinator.tasks.get(&tid).unwrap();
+    assert_eq!(rec.source_kind, "direct_http");
+    assert_eq!(rec.audio_url.as_deref(), Some(audio_url));
+    assert_eq!(rec.referer.as_deref(), Some("https://www.douyin.com/"));
+
+    let prompt_req = mdm_app::IpcRequest {
+        version: 1,
+        token: String::new(),
+        command: "ui.prompt_download".to_string(),
+        args: serde_json::json!({
+            "url": video_url,
+            "audio_url": audio_url,
+            "filename": "prompt_dash.mp4",
+            "referer": "https://www.douyin.com/"
+        }),
+    };
+    let (prompt_resp, _) = app.handle_ipc_request(&prompt_req);
+    assert!(prompt_resp.ok, "ui.prompt_download failed: {:?}", prompt_resp.error);
+    assert_eq!(app.pending_audio_url.as_deref(), Some(audio_url));
+    app.pending_start_now = false;
+    assert!(app.confirm_download_info_dialog());
+    let prompted_tid = app.last_task_id.clone().unwrap();
+    let prompted_rec = app.coordinator.tasks.get(&prompted_tid).unwrap();
+    assert_eq!(prompted_rec.source_kind, "direct_http");
+    assert_eq!(prompted_rec.audio_url.as_deref(), Some(audio_url));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_native_dash_pair_audio_only_downloads_m4a() {
+    let audio_payload: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 211) as u8).collect();
+    let expected_sha = hex::encode(Sha256::digest(&audio_payload));
+    let base_url = spawn_test_http_server(audio_payload);
+
+    let root = temp_dir("rushdrop-p2-dash-audio-only");
+    let out_dir = root.join("downloads");
+    let log_dir = root.join("logs");
+    let log_store = Arc::new(SiteLogStore::new(SiteLogConfig {
+        root_dir: log_dir,
+        ..Default::default()
+    }));
+
+    let (handle, events) = spawn_worker_with_config(log_store, 1);
+    handle.start(StartRequest {
+        task_id: "task-dash-audio".to_string(),
+        attempt_id: "att-dash-audio".to_string(),
+        page_url: format!("{}/media-video-avc1", base_url),
+        file_name_hint: "dash_clip.mp4".to_string(),
+        output_dir: Some(out_dir.to_string_lossy().to_string()),
+        media_intent: Some(mdm_app::build_media_intent_from_selection(None, None, true)),
+        engine_mode: DownloadEngineMode::Auto,
+        max_connections: 2,
+        network_mode: "system".to_string(),
+        proxy_url: None,
+        ytdlp_cookies_file: None,
+        ytdlp_cookies_from_browser: None,
+        referer: Some("https://www.douyin.com/".to_string()),
+        audio_url: Some(format!("{}/media-audio-und-mp4a", base_url)),
+        hf_source: None,
+        hf_sub_files: Vec::new(),
+        hf_token: None,
+    });
+
+    let mut completed_path = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(evt) = events.recv_timeout(Duration::from_millis(200)) {
+            match evt {
+                WorkerEvent::Completed { final_path, .. } => {
+                    completed_path = final_path;
+                    break;
+                }
+                WorkerEvent::Failed { error, .. } => {
+                    panic!("dash audio_only worker failed: {:?}", error);
+                }
+                _ => {}
+            }
+        }
+    }
+    let final_path = PathBuf::from(completed_path.expect("must complete"));
+    assert_eq!(final_path.extension().and_then(|e| e.to_str()), Some("m4a"));
+    let actual_sha = hex::encode(Sha256::digest(std::fs::read(&final_path).unwrap()));
+    assert_eq!(actual_sha, expected_sha);
 
     let _ = std::fs::remove_dir_all(&root);
 }

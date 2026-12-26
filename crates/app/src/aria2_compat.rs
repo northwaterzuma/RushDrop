@@ -963,6 +963,7 @@ impl RustCatchDesktopApp {
                         ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
                         ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
                         referer: task.referer.clone(),
+                        audio_url: task.audio_url.clone(),
                         hf_source: task.hf_source.clone(),
                         hf_sub_files: task.hf_sub_files.clone(),
                         hf_token: None,

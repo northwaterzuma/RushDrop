@@ -270,15 +270,16 @@ assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8"
     bgHook.background;
 
   const modalUrl =
-    "https://www.douyin.com/user/self?from_tab_name=main&modal_id=7721541441248169103&showTab=like";
+    "https://www.douyin.com/user/self?from_tab_name=main&modal_id=1234567890123456789&showTab=like";
   assert.equal(
     canonicalizeVideoPageUrl(modalUrl),
-    "https://www.douyin.com/video/7721541441248169103"
+    "https://www.douyin.com/video/1234567890123456789"
   );
   assert.equal(isCanonicalVideoSitePage(modalUrl), true);
-  assert.equal(isCanonicalVideoSitePage("https://live.douyin.com/123456?modal_id=7721541441248169103"), false);
+  assert.equal(isCanonicalVideoSitePage("https://live.douyin.com/123456?modal_id=1234567890123456789"), false);
 
-  const resolvedDy = resolveDownloadTargetForMessage(
+  // On multi-video Douyin pages, clicking an unplayed video while another plays must refuse rather than steal another stream.
+  const blockedDy = resolveDownloadTargetForMessage(
     {
       srcUrl: "blob:https://www.douyin.com/xyz",
       multiVideoPage: true,
@@ -289,9 +290,25 @@ assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8"
     modalUrl,
     "Douyin"
   );
-  assert.equal(resolvedDy.ok, true);
-  assert.equal(resolvedDy.targetUrl, "https://www.douyin.com/video/7721541441248169103");
-  assert.equal(resolvedDy.kind, "page_url");
+  assert.equal(blockedDy.ok, false);
+  assert.match(blockedDy.userHint, /播放/);
+
+  // Canonical fallback when no stream is sniffed yet and no other video is playing.
+  const emptyTabId = 99;
+  const resolvedDyFallback = resolveDownloadTargetForMessage(
+    {
+      srcUrl: "blob:https://www.douyin.com/xyz",
+      multiVideoPage: false,
+      clickedVideoIsPlaying: false,
+      anotherVideoIsPlaying: false
+    },
+    emptyTabId,
+    modalUrl,
+    "Douyin"
+  );
+  assert.equal(resolvedDyFallback.ok, true);
+  assert.equal(resolvedDyFallback.targetUrl, "https://www.douyin.com/video/1234567890123456789");
+  assert.equal(resolvedDyFallback.kind, "page_url");
 
   // Split DASH tracks without extension must be rejected by the sniffer.
   const dashHeaders = [
@@ -362,7 +379,7 @@ assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8"
     "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok"
   );
 
-  // 6. Douyin modal page prefers clicked video's direct HTTP stream over 403-prone detail API, falls back to canonical page_url when blob.
+  // 6. Douyin modal page prefers clicked video's direct HTTP stream over 403-prone detail API.
   const resolvedDirectDy = resolveDownloadTargetForMessage(
     {
       srcUrl: "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok",
@@ -377,8 +394,119 @@ assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8"
   assert.equal(resolvedDirectDy.ok, true);
   assert.equal(resolvedDirectDy.kind, "direct_http");
   assert.equal(resolvedDirectDy.targetUrl, "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok");
-  assert.equal(resolvedDirectDy.hint, "douyin_7721541441248169103.mp4");
+  assert.equal(resolvedDirectDy.hint, "douyin_1234567890123456789.mp4");
   assert.equal(resolvedDirectDy.referer, "https://www.douyin.com/");
 }
 
-console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=10");
+// 7. 206 Partial Content with Content-Range must report total size instead of segment length (< 512 KiB).
+{
+  const { getContentLength, isMediaResourceUrl } = bgHook.background;
+  const rangeHeaders = [
+    { name: "content-type", value: "video/mp4" },
+    { name: "content-length", value: "262144" },
+    { name: "content-range", value: "bytes 0-262143/12345678" }
+  ];
+  assert.equal(getContentLength(rangeHeaders), 12345678);
+  assert.equal(
+    isMediaResourceUrl("https://cdn.example.invalid/item/video.mp4", rangeHeaders),
+    "mp4"
+  );
+}
+
+// 8. Douyin blob: video prefers sniffed progressive MP4 over canonical page_url (bypasses 403 API).
+{
+  const { tabMediaCandidates, getNavEpoch, resolveDownloadTargetForMessage } = bgHook.background;
+  const dyTab = 77;
+  const dyEpoch = getNavEpoch(dyTab);
+  const mp4Url = "https://cdn.example.invalid/douyin/progressive.mp4";
+  const m = new Map();
+  m.set(mp4Url, {
+    url: mp4Url,
+    kind: "mp4",
+    filename: "progressive.mp4",
+    referer: "https://www.douyin.com/",
+    contentLength: 4_500_000,
+    frameId: 0,
+    navEpoch: dyEpoch,
+    ts: 200_000
+  });
+  tabMediaCandidates.set(dyTab, m);
+
+  const res = resolveDownloadTargetForMessage(
+    {
+      srcUrl: "blob:https://www.douyin.com/mse-stream",
+      multiVideoPage: false,
+      clickedVideoIsPlaying: true,
+      anotherVideoIsPlaying: false,
+      videoPlayStartedAt: 199_500
+    },
+    dyTab,
+    "https://www.douyin.com/video/1234567890123456789",
+    "Demo Douyin"
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, "direct_http");
+  assert.equal(res.targetUrl, mp4Url);
+  assert.equal(res.hint, "douyin_1234567890123456789.mp4");
+  assert.equal(res.referer, "https://www.douyin.com/");
+}
+
+// 9. Douyin split DASH tracks pair by assetGroupKey and never emit silent single-track video.
+{
+  const {
+    tabDashTracks,
+    getNavEpoch,
+    classifySplitDashTrackUrl,
+    pickBestPairedDashMedia,
+    resolveDownloadTargetForMessage
+  } = bgHook.background;
+  const dashTab = 88;
+  const dashEpoch = getNavEpoch(dashTab);
+  const vUrl = "https://cdn.example.invalid/obj/group99887766/media-video-avc1?sig=1";
+  const aUrl = "https://cdn.example.invalid/obj/group99887766/media-audio-und-mp4a?sig=2";
+  const otherAUrl = "https://cdn.example.invalid/obj/other11223344/media-audio-und-mp4a?sig=3";
+  assert.equal(classifySplitDashTrackUrl(vUrl, [{ name: "content-range", value: "bytes 0-100/5000000" }]).assetGroupKey, "group99887766");
+  assert.equal(classifySplitDashTrackUrl(aUrl, [{ name: "content-length", value: "800000" }]).role, "audio");
+  assert.equal(classifySplitDashTrackUrl("https://cdn.example.invalid/obj/group99887766/media-video-avc1?bytestart=0&byteend=99", []), null);
+
+  // Video-only must return null (no silent video).
+  tabDashTracks.set(dashTab, {
+    videos: new Map([[vUrl, { url: vUrl, role: "video", codecHint: "avc1", assetGroupKey: "group99887766", contentLength: 5_000_000, referer: "https://www.douyin.com/", frameId: 0, navEpoch: dashEpoch, ts: 300_000 }]]),
+    audios: new Map()
+  });
+  assert.equal(pickBestPairedDashMedia(dashTab, { playStartedAt: 299_500 }), null);
+
+  // Adding matching & unrelated audio picks the same assetGroupKey.
+  tabDashTracks.get(dashTab).audios.set(otherAUrl, {
+    url: otherAUrl, role: "audio", codecHint: "mp4a", assetGroupKey: "other11223344", contentLength: 9_000_000, referer: "https://www.douyin.com/", frameId: 0, navEpoch: dashEpoch, ts: 300_050
+  });
+  tabDashTracks.get(dashTab).audios.set(aUrl, {
+    url: aUrl, role: "audio", codecHint: "mp4a", assetGroupKey: "group99887766", contentLength: 800_000, referer: "https://www.douyin.com/", frameId: 0, navEpoch: dashEpoch, ts: 300_100
+  });
+  const pair = pickBestPairedDashMedia(dashTab, { playStartedAt: 299_500 });
+  assert.ok(pair);
+  assert.equal(pair.kind, "dash_pair");
+  assert.equal(pair.url, vUrl);
+  assert.equal(pair.audioUrl, aUrl);
+  assert.equal(pair.contentLength, 5_800_000);
+
+  const resolvedDash = resolveDownloadTargetForMessage(
+    {
+      srcUrl: "blob:https://www.douyin.com/mse-dash",
+      multiVideoPage: false,
+      clickedVideoIsPlaying: true,
+      anotherVideoIsPlaying: false,
+      videoPlayStartedAt: 299_500
+    },
+    dashTab,
+    "https://www.douyin.com/video/1234567890123456789",
+    "Demo Dash"
+  );
+  assert.equal(resolvedDash.ok, true);
+  assert.equal(resolvedDash.kind, "dash_pair");
+  assert.equal(resolvedDash.targetUrl, vUrl);
+  assert.equal(resolvedDash.audioUrl, aUrl);
+  assert.equal(resolvedDash.hint, "douyin_1234567890123456789.mp4");
+}
+
+console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=13");

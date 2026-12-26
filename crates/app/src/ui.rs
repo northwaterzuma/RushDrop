@@ -269,6 +269,7 @@ pub struct RustCatchDesktopApp {
     pub last_clipboard_prompt_url: Option<String>,
     pub pending_prompt_source: Option<String>,
     pub pending_referer: Option<String>,
+    pub pending_audio_url: Option<String>,
     pub pending_quality_mode: String,
     pub pending_quality_label: String,
     pub pending_probed_formats: Vec<crate::runner::MediaFormatOption>,
@@ -422,6 +423,7 @@ impl Default for RustCatchDesktopApp {
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
             pending_referer: None,
+            pending_audio_url: None,
             pending_quality_mode: "best".to_string(),
             pending_quality_label: "最高画质 (自动最佳)".to_string(),
             pending_probed_formats: Vec::new(),
@@ -692,6 +694,7 @@ impl RustCatchDesktopApp {
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
             pending_referer: None,
+            pending_audio_url: None,
             pending_quality_mode: "best".to_string(),
             pending_quality_label: "最高画质 (自动最佳)".to_string(),
             pending_probed_formats: Vec::new(),
@@ -969,6 +972,7 @@ impl RustCatchDesktopApp {
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
             ytdlp_cookies_from_browser: self.ytdlp_cookies_from_browser.clone(),
             referer: task.referer.clone(),
+            audio_url: task.audio_url.clone(),
             hf_source: task.hf_source.clone(),
             hf_sub_files: task.hf_sub_files.clone(),
             hf_token,
@@ -1385,6 +1389,7 @@ impl RustCatchDesktopApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        self.pending_audio_url = None;
         self.pending_url = normalized;
         self.pending_category =
             infer_category_with_rules(&file_name, is_media_site, &self.category_rules);
@@ -1570,12 +1575,21 @@ impl RustCatchDesktopApp {
             return true;
         }
 
+        let has_audio_url = self
+            .pending_audio_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"));
         let media_intent = self.pending_media_intent();
-        let routed_engine = select_download_engine(
-            &self.pending_url,
-            media_intent.as_ref(),
-            DownloadEngineMode::Auto,
-        );
+        let routed_engine = if has_audio_url {
+            "native_dash"
+        } else {
+            select_download_engine(
+                &self.pending_url,
+                media_intent.as_ref(),
+                DownloadEngineMode::Auto,
+            )
+        };
         let source = if routed_engine == "huggingface" {
             let Some(target) = mdm_tools::parse_hf_target(&self.pending_url, &self.hf_endpoint)
             else {
@@ -1597,7 +1611,7 @@ impl RustCatchDesktopApp {
                 include_globs,
                 exclude_globs: Vec::new(),
             }
-        } else if matches!(routed_engine, "native_http" | "native_ftp") {
+        } else if matches!(routed_engine, "native_http" | "native_ftp" | "native_dash") {
             SourceSpec::DirectHttp {
                 url: self.pending_url.clone(),
                 page_url: None,
@@ -1642,13 +1656,22 @@ impl RustCatchDesktopApp {
         }
         let task_id = response.task_id.unwrap_or_default();
         if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
-            let is_video_cat = rec.media_intent.as_ref().is_some_and(|m| m.kind != MediaKind::AudioOnly);
+            let is_audio_only = rec
+                .media_intent
+                .as_ref()
+                .is_some_and(|m| m.kind == MediaKind::AudioOnly);
+            let is_video_cat = !is_audio_only && (rec.media_intent.is_some() || has_audio_url);
             rec.category = infer_category_with_rules(
                 &self.pending_file_name,
                 is_video_cat,
                 &self.category_rules,
             );
             rec.referer = self.pending_referer.clone();
+            rec.audio_url = if has_audio_url {
+                self.pending_audio_url.clone()
+            } else {
+                None
+            };
         }
         self.selected_task_ids = vec![task_id.clone()];
         self.last_task_id = Some(task_id.clone());
@@ -2033,6 +2056,13 @@ impl RustCatchDesktopApp {
             "quality_label": self.pending_quality_label,
             "hidden_to_tray": false,
         }))
+    }
+
+    pub fn set_pending_audio_url(&mut self, audio_url: Option<&str>) {
+        self.pending_audio_url = audio_url
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .map(str::to_string);
     }
 
     pub fn is_browser_bridge_registered(&self) -> bool {

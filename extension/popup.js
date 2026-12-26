@@ -70,7 +70,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           left.title = item.url;
           const badge = document.createElement("span");
           badge.className = "badge";
-          badge.textContent = String(item.kind || "media").toUpperCase();
+          badge.textContent =
+            item.kind === "dash_pair"
+              ? "DASH合流"
+              : String(item.kind || "media").toUpperCase();
           left.appendChild(badge);
           const sizeBytes = Number(item.contentLength || 0);
           const sizeSuffix =
@@ -89,6 +92,7 @@ document.addEventListener("DOMContentLoaded", async () => {
               {
                 type: "send_candidate",
                 url: item.url,
+                audioUrl: item.audioUrl || null,
                 filename: item.filename,
                 kind: item.kind,
                 pageUrl: activeTab ? activeTab.url : item.url,
@@ -114,7 +118,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageBtn.addEventListener("click", () => {
     if (!activeTab || !activeTab.url) return;
     msgEl.textContent = "正在发送当前页面地址到 RushDrop...";
-    chrome.runtime.sendMessage({ type: "send_page_url", pageUrl: activeTab.url }, (res) => {
+    chrome.runtime.sendMessage(
+      {
+        type: "send_page_url",
+        pageUrl: activeTab.url,
+        tabId: activeTab.id != null ? activeTab.id : null,
+        title: activeTab.title || ""
+      },
+      (res) => {
       msgEl.textContent = res && res.ok ? "已发送页面至 RushDrop 媒体引擎" : `发送失败: ${(res && res.error) || "未知错误"}`;
     });
   });

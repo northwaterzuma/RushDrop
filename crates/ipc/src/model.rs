@@ -79,6 +79,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
     pub hf_sub_files: Vec<HfSubFileRecord>,
     #[serde(default)]
     pub hf_source: Option<HfSourceMeta>,
@@ -202,6 +204,7 @@ impl TaskRecord {
             error_code: None,
             owned_artifact_paths: Vec::new(),
             referer: None,
+            audio_url: None,
             hf_sub_files: Vec::new(),
             hf_source,
             aria2_gid: None,

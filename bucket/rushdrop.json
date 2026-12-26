@@ -1,12 +1,12 @@
 {
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Fast native Rust + egui cross-platform download manager (No Electron) with IDM-style UI, video floating bar, remote ZIP Range preview, and AI-agent CLI/MCP.",
   "homepage": "https://github.com/northwaterzuma/RushDrop",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/northwaterzuma/RushDrop/releases/download/v0.9.2/rushdrop-win64-portable.zip",
-      "hash": "f2792ca83189ca3312635af601eabb1484728b6eac278f6779b7ac5e45aae570"
+      "url": "https://github.com/northwaterzuma/RushDrop/releases/download/v0.9.3/rushdrop-win64-portable.zip",
+      "hash": "9a2f483f0e525e2ad0971fec133338a33152d071604e8e4bd23c69257fe4a283"
     }
   },
   "bin": [

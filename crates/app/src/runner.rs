@@ -502,6 +502,21 @@ impl WorkerHandle {
         rx
     }
 
+    pub fn run_hf_inspect_blocking(
+        &self,
+        target: &mdm_tools::HfTarget,
+        hf_token: Option<&str>,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<Vec<mdm_tools::HfRemoteFile>, ErrorDetail> {
+        self.tokio_rt.block_on(mdm_tools::fetch_hf_repo_files(
+            target,
+            hf_token,
+            network_mode,
+            proxy_url,
+        ))
+    }
+
     pub fn run_site_grab_blocking(
         &self,
         req: GrabberRequest,
@@ -1568,6 +1583,7 @@ fn handle_native_http_request(
         .clamp(1, mdm_engine::HARD_MAX_CONNECTIONS);
     cfg.network_mode = normalize_network_mode(&request.network_mode);
     cfg.proxy_url = request.proxy_url.clone();
+    cfg.compute_sha256 = cfg.expected_sha256.is_some();
     if let Some(r) = request
         .referer
         .as_deref()
@@ -1635,14 +1651,18 @@ fn handle_native_http_request(
     match outcome {
         Ok(res) => {
             let final_str = res.final_path.to_string_lossy().to_string();
-            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let sha_note = if res.sha256.is_empty() {
+                "skipped".to_string()
+            } else {
+                format!("{}...", res.sha256.chars().take(12).collect::<String>())
+            };
             let summary = format!(
-                "原生 HTTP 下载完成: {} | {} B | 多段={} | 断点续传={} B | SHA256={}...",
+                "原生 HTTP 下载完成: {} | {} B | 多段={} | 断点续传={} B | SHA256={}",
                 final_str,
                 res.bytes_received,
                 res.used_multi_segment,
                 res.resumed_from_bytes,
-                sha_prefix
+                sha_note
             );
             log(event_tx, &request.task_id, summary.clone());
             dialogue.finish("completed", None, Some(&summary));
@@ -1702,12 +1722,13 @@ fn handle_native_ftp_request(
 
     let root = install_root();
     let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
-    let cfg = FtpTransferConfig::new(
+    let mut cfg = FtpTransferConfig::new(
         request.task_id.clone(),
         request.page_url.clone(),
         out_dir.clone(),
         request.file_name_hint.clone(),
     );
+    cfg.compute_sha256 = cfg.expected_sha256.is_some();
 
     log(
         event_tx,
@@ -1760,14 +1781,18 @@ fn handle_native_ftp_request(
     match outcome {
         Ok(res) => {
             let final_str = res.final_path.to_string_lossy().to_string();
-            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let sha_note = if res.sha256.is_empty() {
+                "skipped".to_string()
+            } else {
+                format!("{}...", res.sha256.chars().take(12).collect::<String>())
+            };
             let summary = format!(
-                "原生 FTP/FTPS 下载完成 ({:?}): {} | {} B | 断点续传={} B | SHA256={}...",
+                "原生 FTP/FTPS 下载完成 ({:?}): {} | {} B | 断点续传={} B | SHA256={}",
                 res.security,
                 final_str,
                 res.bytes_received,
                 res.resumed_from_bytes,
-                sha_prefix
+                sha_note
             );
             log(event_tx, &request.task_id, summary.clone());
             dialogue.finish("completed", None, Some(&summary));
@@ -2016,6 +2041,7 @@ fn handle_huggingface_request(
             cfg.network_mode = request.network_mode.clone();
             cfg.proxy_url = request.proxy_url.clone();
             cfg.expected_sha256 = sub_files[idx].lfs_sha256.clone();
+            cfg.compute_sha256 = cfg.expected_sha256.is_some();
             cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
             if let Some(tok) = request
                 .hf_token
@@ -2192,6 +2218,7 @@ fn handle_huggingface_request(
         cfg.network_mode = request.network_mode.clone();
         cfg.proxy_url = request.proxy_url.clone();
         cfg.expected_sha256 = sub_files[idx].lfs_sha256.clone();
+        cfg.compute_sha256 = cfg.expected_sha256.is_some();
         cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
         if let Some(tok) = request
             .hf_token
@@ -2605,6 +2632,53 @@ fn handle_request(
         "未配置".to_string()
     };
 
+    if mdm_tools::extract_bilibili_bvid(&request.page_url).is_some()
+        && request.media_intent.as_ref().map(|m| m.kind) != Some(MediaKind::SubtitlesOnly)
+    {
+        match try_bilibili_native_dash_download(
+            &request,
+            &out_dir,
+            &ffmpeg_bin,
+            &normalized_net_mode,
+            effective_manual_proxy.as_deref(),
+            cookies_path.as_deref(),
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+            event_tx,
+            &dialogue,
+        ) {
+            Ok(final_path) => {
+                let final_str = final_path.to_string_lossy().to_string();
+                let summary = format!("B站原生多段引擎下载完成: {}", final_str);
+                log(event_tx, &request.task_id, summary.clone());
+                dialogue.finish("completed", None, Some(&summary));
+                let _ = event_tx.send(WorkerEvent::Completed {
+                    task_id: request.task_id,
+                    attempt_id: request.attempt_id,
+                    final_path: Some(final_str),
+                });
+                return;
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => {
+                dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+                log(event_tx, &request.task_id, "任务已停止，原生多段传输已清理");
+                let _ = event_tx.send(WorkerEvent::Cancelled {
+                    task_id: request.task_id,
+                    attempt_id: request.attempt_id,
+                });
+                return;
+            }
+            Err(err) => {
+                log(
+                    event_tx,
+                    &request.task_id,
+                    format!("B站原生多段直连回退 yt-dlp: {}", err.message),
+                );
+            }
+        }
+    }
+
     let run_once = |page_url: &str,
                     impersonate_chrome: bool,
                     fragment_concurrency: u8|
@@ -2736,15 +2810,26 @@ fn handle_request(
         let dialogue_out = Arc::clone(&dialogue);
         let stdout_thread = thread::spawn(move || {
             let mut stdout_lines = Vec::new();
+            let mut last_prog_emit: Option<Instant> = None;
             read_lossy_lines(stdout, |line| {
                 if let Some(prog) = parse_ytdlp_progress_line(&line) {
-                    let _ = stdout_tx.send(WorkerEvent::Progress {
-                        task_id: stdout_task_id.clone(),
-                        attempt_id: stdout_attempt_id.clone(),
-                        bytes: prog.downloaded_bytes,
-                        total_bytes: prog.total_bytes,
-                        speed_bps: prog.speed_bps,
-                    });
+                    let now = Instant::now();
+                    let is_done = prog
+                        .total_bytes
+                        .is_some_and(|tot| tot > 0 && prog.downloaded_bytes >= tot);
+                    if is_done
+                        || last_prog_emit
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(150))
+                    {
+                        last_prog_emit = Some(now);
+                        let _ = stdout_tx.send(WorkerEvent::Progress {
+                            task_id: stdout_task_id.clone(),
+                            attempt_id: stdout_attempt_id.clone(),
+                            bytes: prog.downloaded_bytes,
+                            total_bytes: prog.total_bytes,
+                            speed_bps: prog.speed_bps,
+                        });
+                    }
                     return;
                 }
                 dialogue_out.record(
@@ -3000,6 +3085,408 @@ fn handle_request(
         );
         fail(event_tx, &request.task_id, &request.attempt_id, error);
     }
+}
+
+fn resolve_unique_output_path(out_dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = out_dir.join(format!("{}.{}", stem, ext));
+    if !base.exists() {
+        return base;
+    }
+    for idx in 1..10_000 {
+        let candidate = out_dir.join(format!("{} ({}).{}", stem, idx, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    out_dir.join(format!(
+        "{}_{}.{}",
+        stem,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        ext
+    ))
+}
+
+fn emit_combined_bili_progress(
+    tx: &WorkerEventSender,
+    tid: &str,
+    aid: &str,
+    vd: &AtomicU64,
+    ad: &AtomicU64,
+    vt: &AtomicU64,
+    at: &AtomicU64,
+    vs: &AtomicU64,
+    as_: &AtomicU64,
+    le: &Mutex<Option<Instant>>,
+) {
+    if let Ok(mut guard) = le.try_lock() {
+        let now = Instant::now();
+        if guard.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(150)) {
+            *guard = Some(now);
+            let tot = vt.load(Ordering::Relaxed).saturating_add(at.load(Ordering::Relaxed));
+            let _ = tx.send(WorkerEvent::Progress {
+                task_id: tid.to_string(),
+                attempt_id: aid.to_string(),
+                bytes: vd.load(Ordering::Relaxed).saturating_add(ad.load(Ordering::Relaxed)),
+                total_bytes: (tot > 0).then_some(tot),
+                speed_bps: vs.load(Ordering::Relaxed).saturating_add(as_.load(Ordering::Relaxed)),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_bilibili_native_dash_download(
+    request: &StartRequest,
+    out_dir: &Path,
+    ffmpeg_bin: &Path,
+    normalized_net_mode: &str,
+    effective_manual_proxy: Option<&str>,
+    cookies_path: Option<&Path>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+    event_tx: &WorkerEventSender,
+    dialogue: &Arc<crate::site_log::SiteDialogueHandle>,
+) -> Result<PathBuf, ErrorDetail> {
+    let cookies_str = cookies_path.and_then(|p| p.to_str());
+    let probe = tokio_rt
+        .block_on(mdm_tools::probe_media_formats_native_async(
+            &request.page_url,
+            normalized_net_mode,
+            effective_manual_proxy,
+            cookies_str,
+            request.referer.as_deref(),
+        ))
+        .ok_or_else(|| ErrorDetail {
+            code: ErrorCode::FormatUnavailable,
+            message: "未获取到 B站 DASH 直链".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+
+    let kind = request
+        .media_intent
+        .as_ref()
+        .map(|m| m.kind)
+        .unwrap_or(MediaKind::VideoAudio);
+    let max_h = request.media_intent.as_ref().and_then(|m| m.max_height);
+    let sel_fid = request
+        .media_intent
+        .as_ref()
+        .filter(|m| m.selected_format_ids.len() == 1)
+        .map(|m| m.selected_format_ids[0].trim());
+
+    let audio_url = if kind != MediaKind::VideoOnly {
+        probe
+            .formats
+            .iter()
+            .find(|f| f.is_audio_only && f.resolved_url.is_some())
+            .and_then(|f| f.resolved_url.clone())
+    } else {
+        None
+    };
+
+    let video_url = if kind != MediaKind::AudioOnly {
+        let pick_by_id = sel_fid.and_then(|fid| {
+            probe
+                .formats
+                .iter()
+                .find(|f| !f.is_audio_only && f.format_id == fid && f.resolved_url.is_some())
+        });
+        let pick_by_height = max_h.and_then(|mh| {
+            probe.formats.iter().find(|f| {
+                !f.is_audio_only
+                    && f.resolved_url.is_some()
+                    && f.height.is_some_and(|h| h <= mh)
+            })
+        });
+        let pick_best = probe
+            .formats
+            .iter()
+            .find(|f| !f.is_audio_only && f.resolved_url.is_some());
+        pick_by_id
+            .or(pick_by_height)
+            .or(pick_best)
+            .and_then(|f| f.resolved_url.clone())
+    } else {
+        None
+    };
+
+    if kind == MediaKind::AudioOnly && audio_url.is_none() {
+        return Err(ErrorDetail {
+            code: ErrorCode::FormatUnavailable,
+            message: "未获取到 B站音频直链".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+    if kind != MediaKind::AudioOnly && video_url.is_none() {
+        return Err(ErrorDetail {
+            code: ErrorCode::FormatUnavailable,
+            message: "未获取到 B站视频直链".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+    if video_url.is_some() && audio_url.is_some() && !ffmpeg_bin.is_file() {
+        return Err(ErrorDetail {
+            code: ErrorCode::ToolUnavailable,
+            message: "缺少 ffmpeg 无法无损合并音视频".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("Referer".to_string(), "https://www.bilibili.com/".to_string());
+    headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+    );
+    if let Some(cp) = cookies_path
+        && let Some(cookie_hdr) = mdm_tools::extract_cookie_header_for_domain(cp, "bilibili.com")
+    {
+        headers.insert("Cookie".to_string(), cookie_hdr);
+    }
+
+    let stem = output_stem(&request.file_name_hint);
+    let conns = request.max_connections.clamp(4, 8);
+    let temp_v_name = format!("{}.bili_v_{}.m4s", stem, request.attempt_id);
+    let temp_a_name = format!("{}.bili_a_{}.m4a", stem, request.attempt_id);
+    let temp_v_path = out_dir.join(&temp_v_name);
+    let temp_a_path = out_dir.join(&temp_a_name);
+    let cleanup_temps = || {
+        let _ = std::fs::remove_file(&temp_v_path);
+        let _ = std::fs::remove_file(&temp_a_path);
+    };
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启用 B站原生 Rust 多段 DASH 直连引擎 (并发连接={}/轨)",
+            conns
+        ),
+    );
+    dialogue.record(
+        "native_dash_fastpath",
+        SiteDialogueDetails {
+            url: Some(request.page_url.clone()),
+            hint_for_ai: Some("Attempting concurrent Rust multi-segment Bilibili DASH download".to_string()),
+            ..Default::default()
+        },
+    );
+
+    let v_done = Arc::new(AtomicU64::new(0));
+    let a_done = Arc::new(AtomicU64::new(0));
+    let v_total = Arc::new(AtomicU64::new(0));
+    let a_total = Arc::new(AtomicU64::new(0));
+    let v_speed = Arc::new(AtomicU64::new(0));
+    let a_speed = Arc::new(AtomicU64::new(0));
+    let last_emit = Arc::new(Mutex::new(None::<Instant>));
+
+    let make_cfg = |tid_suffix: &str, url: String, hint: String| {
+        let mut cfg = TransferConfig::new(
+            format!("{}-{}", request.task_id, tid_suffix),
+            url,
+            out_dir.to_path_buf(),
+            hint,
+        );
+        cfg.max_connections = conns;
+        cfg.network_mode = normalized_net_mode.to_string();
+        cfg.proxy_url = effective_manual_proxy.map(str::to_string);
+        cfg.extra_headers = headers.clone();
+        cfg.collision_policy = mdm_ipc::CollisionPolicy::Overwrite;
+        cfg.compute_sha256 = false;
+        cfg
+    };
+
+    let dl_res: Result<(Option<PathBuf>, Option<PathBuf>), ErrorDetail> = tokio_rt.block_on(async {
+        let v_fut = async {
+            if let Some(url) = video_url {
+                let cfg = make_cfg("bv", url, temp_v_name.clone());
+                let tx = event_tx.clone();
+                let tid = request.task_id.clone();
+                let aid = request.attempt_id.clone();
+                let (vd, ad, vt, at, vs, as_, le) = (
+                    Arc::clone(&v_done),
+                    Arc::clone(&a_done),
+                    Arc::clone(&v_total),
+                    Arc::clone(&a_total),
+                    Arc::clone(&v_speed),
+                    Arc::clone(&a_speed),
+                    Arc::clone(&last_emit),
+                );
+                let res = execute_http_download(
+                    cfg,
+                    rate_limiter.clone(),
+                    Arc::clone(cancel_flag),
+                    move |p| {
+                        vd.store(p.bytes_received, Ordering::Relaxed);
+                        if let Some(t) = p.total_bytes {
+                            vt.store(t, Ordering::Relaxed);
+                        }
+                        vs.store(p.speed_bps, Ordering::Relaxed);
+                        emit_combined_bili_progress(
+                            &tx, &tid, &aid, &vd, &ad, &vt, &at, &vs, &as_, &le,
+                        );
+                    },
+                    |_| {},
+                )
+                .await?;
+                Ok::<Option<PathBuf>, ErrorDetail>(Some(res.final_path))
+            } else {
+                Ok(None)
+            }
+        };
+        let a_fut = async {
+            if let Some(url) = audio_url {
+                let cfg = make_cfg("ba", url, temp_a_name.clone());
+                let tx = event_tx.clone();
+                let tid = request.task_id.clone();
+                let aid = request.attempt_id.clone();
+                let (vd, ad, vt, at, vs, as_, le) = (
+                    Arc::clone(&v_done),
+                    Arc::clone(&a_done),
+                    Arc::clone(&v_total),
+                    Arc::clone(&a_total),
+                    Arc::clone(&v_speed),
+                    Arc::clone(&a_speed),
+                    Arc::clone(&last_emit),
+                );
+                let res = execute_http_download(
+                    cfg,
+                    rate_limiter.clone(),
+                    Arc::clone(cancel_flag),
+                    move |p| {
+                        ad.store(p.bytes_received, Ordering::Relaxed);
+                        if let Some(t) = p.total_bytes {
+                            at.store(t, Ordering::Relaxed);
+                        }
+                        as_.store(p.speed_bps, Ordering::Relaxed);
+                        emit_combined_bili_progress(
+                            &tx, &tid, &aid, &vd, &ad, &vt, &at, &vs, &as_, &le,
+                        );
+                    },
+                    |_| {},
+                )
+                .await?;
+                Ok::<Option<PathBuf>, ErrorDetail>(Some(res.final_path))
+            } else {
+                Ok(None)
+            }
+        };
+        let (vr, ar) = tokio::join!(v_fut, a_fut);
+        match (vr, ar) {
+            (Ok(vp), Ok(ap)) => Ok((vp, ap)),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    });
+
+    let (vp_opt, ap_opt) = match dl_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            cleanup_temps();
+            return Err(err);
+        }
+    };
+
+    let final_path = match (vp_opt, ap_opt) {
+        (Some(vp), Some(ap)) => {
+            let target = resolve_unique_output_path(out_dir, stem, "mp4");
+            let mut cmd = Command::new(ffmpeg_bin);
+            apply_no_window(&mut cmd);
+            cmd.args(["-y", "-loglevel", "error", "-i"])
+                .arg(&vp)
+                .arg("-i")
+                .arg(&ap)
+                .args(["-c", "copy", "-movflags", "+faststart"])
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            let mut child = ManagedChild::spawn(&mut cmd).map_err(|e| {
+                cleanup_temps();
+                ErrorDetail {
+                    code: ErrorCode::ToolUnavailable,
+                    message: format!("启动 ffmpeg 合并失败: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                }
+            })?;
+            let wait_res = child.wait_with_cancel(cancel_flag).map_err(|e| {
+                cleanup_temps();
+                ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("等待 ffmpeg 合并失败: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                }
+            })?;
+            cleanup_temps();
+            match wait_res {
+                ChildWaitOutcome::Cancelled => {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(ErrorDetail {
+                        code: ErrorCode::Cancelled,
+                        message: "ffmpeg merge cancelled".to_string(),
+                        retryable: true,
+                        retry_after_ms: None,
+                    });
+                }
+                ChildWaitOutcome::Exited(st) if st.success() && target.is_file() => target,
+                ChildWaitOutcome::Exited(st) => {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(ErrorDetail {
+                        code: ErrorCode::InternalError,
+                        message: format!("ffmpeg 合并退出码异常: {}", st),
+                        retryable: false,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+        }
+        (None, Some(ap)) => {
+            let target = resolve_unique_output_path(out_dir, stem, "m4a");
+            std::fs::rename(&ap, &target).map_err(|e| {
+                cleanup_temps();
+                ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("提交 B站音频文件失败: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                }
+            })?;
+            target
+        }
+        (Some(vp), None) => {
+            let target = resolve_unique_output_path(out_dir, stem, "mp4");
+            std::fs::rename(&vp, &target).map_err(|e| {
+                cleanup_temps();
+                ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("提交 B站视频文件失败: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                }
+            })?;
+            target
+        }
+        (None, None) => {
+            cleanup_temps();
+            return Err(ErrorDetail {
+                code: ErrorCode::FormatUnavailable,
+                message: "未获取到可用媒体轨".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+    };
+
+    Ok(final_path)
 }
 
 #[cfg(test)]

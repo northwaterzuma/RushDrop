@@ -23,18 +23,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use url::Url;
 
 const MAX_REDIRECTS: usize = 10;
-const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const HASH_CHUNK_BYTES: usize = 1024 * 1024;
 const SEGMENT_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const SEGMENT_FLUSH_MAX_AGE_MS: u64 = 100;
 const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
-const PERIODIC_CHECKPOINT_MIN_INTERVAL_MS: u64 = 2_000;
+const PERIODIC_CHECKPOINT_MIN_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_SLOW_RESCUE_GRACE_MS: u64 = 8_000;
 const DEFAULT_RAMP_INTERVAL_MS: u64 = 3_000;
 const DEFAULT_GLOBAL_CONNECTION_BUDGET: usize = 64;
@@ -306,6 +306,7 @@ pub struct TransferConfig {
     pub network_mode: String,
     pub proxy_url: Option<String>,
     pub expected_sha256: Option<String>,
+    pub compute_sha256: bool,
     pub checkpoint_interval_bytes: u64,
     pub slow_rescue_grace_ms: u64,
     pub enable_endgame: bool,
@@ -332,6 +333,7 @@ impl TransferConfig {
             network_mode: "system".to_string(),
             proxy_url: None,
             expected_sha256: None,
+            compute_sha256: true,
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL_BYTES,
             slow_rescue_grace_ms: DEFAULT_SLOW_RESCUE_GRACE_MS,
             enable_endgame: true,
@@ -367,6 +369,11 @@ struct ProbeOutcome {
     supports_range: bool,
 }
 
+struct SegmentLiveControl {
+    target_end: AtomicU64,
+    evicted: AtomicBool,
+}
+
 struct PlannerRuntime {
     planner: SegmentPlanner,
     validator: SourceValidator,
@@ -385,6 +392,52 @@ struct PlannerRuntime {
     speed_window_at: Instant,
     speed_window_bytes: u64,
     last_speed_bps: u64,
+    live_controls: HashMap<u32, (String, Arc<SegmentLiveControl>)>,
+}
+
+impl PlannerRuntime {
+    fn register_live_control(
+        &mut self,
+        segment_id: u32,
+        worker_id: &str,
+        target_end: u64,
+    ) -> Arc<SegmentLiveControl> {
+        let ctrl = Arc::new(SegmentLiveControl {
+            target_end: AtomicU64::new(target_end),
+            evicted: AtomicBool::new(false),
+        });
+        if let Some((_, old)) = self
+            .live_controls
+            .insert(segment_id, (worker_id.to_string(), Arc::clone(&ctrl)))
+        {
+            old.evicted.store(true, Ordering::Release);
+        }
+        ctrl
+    }
+
+    fn sync_live_controls(&mut self) {
+        let mut stale_ids = Vec::new();
+        for (&seg_id, (owner, ctrl)) in &self.live_controls {
+            match self.planner.segments.iter().find(|s| s.segment_id == seg_id) {
+                Some(seg) => {
+                    ctrl.target_end.store(seg.end, Ordering::Release);
+                    if seg.active_worker.as_deref() != Some(owner.as_str())
+                        || seg.committed_offset >= seg.end
+                    {
+                        ctrl.evicted.store(true, Ordering::Release);
+                        stale_ids.push(seg_id);
+                    }
+                }
+                None => {
+                    ctrl.evicted.store(true, Ordering::Release);
+                    stale_ids.push(seg_id);
+                }
+            }
+        }
+        for id in stale_ids {
+            self.live_controls.remove(&id);
+        }
+    }
 }
 
 fn sanitize_task_token(task_id: &str) -> String {
@@ -412,18 +465,31 @@ pub(crate) fn build_http_client(
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
 ) -> Result<reqwest::Client, ErrorDetail> {
-    build_http_client_with_proto(network_mode, proxy_url, connect_timeout, total_timeout, false)
+    build_http_client_with_options(
+        network_mode,
+        proxy_url,
+        connect_timeout,
+        total_timeout,
+        false,
+        false,
+    )
 }
 
-fn build_http_client_with_proto(
+fn build_http_client_with_options(
     network_mode: &str,
     proxy_url: Option<&str>,
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
     force_http1: bool,
+    follow_redirects: bool,
 ) -> Result<reqwest::Client, ErrorDetail> {
+    let redirect_policy = if follow_redirects {
+        reqwest::redirect::Policy::limited(MAX_REDIRECTS)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirect_policy)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(32)
         .connect_timeout(connect_timeout);
@@ -523,12 +589,13 @@ pub(crate) fn pooled_http_client(
     {
         return Ok(existing.clone());
     }
-    let fresh = build_http_client_with_proto(
+    let fresh = build_http_client_with_options(
         &mode,
         proxy_key.as_deref(),
         Duration::from_secs(20),
         None,
         true,
+        false,
     )?;
     if let Ok(mut guard) = map.lock() {
         if guard.len() >= 16 {
@@ -538,6 +605,86 @@ pub(crate) fn pooled_http_client(
     }
     Ok(fresh)
 }
+
+/// Returns a process-wide pooled general-purpose `reqwest::Client` (HTTP/2 + TLS keep-alive)
+/// keyed by `(network_mode, effective_proxy, timeout_ms, follow_redirects)`.
+pub fn pooled_general_http_client(
+    network_mode: &str,
+    proxy_url: Option<&str>,
+    timeout_ms: Option<u64>,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, ErrorDetail> {
+    static GENERAL_POOL: OnceLock<
+        Mutex<HashMap<(String, Option<String>, Option<u64>, bool), reqwest::Client>>,
+    > = OnceLock::new();
+    let mode = normalize_network_mode(network_mode);
+    let proxy_key = if mode == "manual" {
+        proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_proxy_url_for_remote_dns)
+    } else {
+        None
+    };
+    let key = (mode.clone(), proxy_key.clone(), timeout_ms, follow_redirects);
+    let map = GENERAL_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(existing.clone());
+    }
+    let fresh = build_http_client_with_options(
+        &mode,
+        proxy_key.as_deref(),
+        Duration::from_secs(15),
+        timeout_ms.map(Duration::from_millis),
+        false,
+        follow_redirects,
+    )?;
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, fresh.clone());
+    }
+    Ok(fresh)
+}
+
+#[cfg(windows)]
+fn try_mark_sparse_file(file: &File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = DeviceIoControl(
+            file.as_raw_handle().cast::<c_void>(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn try_mark_sparse_file(_file: &File) {}
 
 #[cfg(windows)]
 fn write_all_at_offset(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<(), ErrorDetail> {
@@ -624,6 +771,34 @@ impl SegmentWriteBuffer {
         self.buf.clear();
     }
 
+    fn take_write_slice(&mut self, max_end: Option<u64>) -> Option<(u64, Vec<u8>, usize)> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let write_len = match max_end {
+            Some(end) => {
+                let rem = end.saturating_sub(self.flushed_offset) as usize;
+                self.buf.len().min(rem)
+            }
+            None => self.buf.len(),
+        };
+        if write_len == 0 {
+            self.buf.clear();
+            return None;
+        }
+        let start_off = self.flushed_offset;
+        let taken = std::mem::take(&mut self.buf);
+        Some((start_off, taken, write_len))
+    }
+
+    fn restore_after_write(&mut self, mut buf: Vec<u8>, new_flushed_offset: u64) -> FlushedOffset {
+        buf.clear();
+        self.buf = buf;
+        self.flushed_offset = new_flushed_offset;
+        FlushedOffset(self.flushed_offset)
+    }
+
+    #[allow(dead_code)]
     fn flush_up_to(
         &mut self,
         file: &File,
@@ -1345,6 +1520,167 @@ async fn buffer_chunk_rate_limited(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn flush_segment_buffer<P>(
+    buf: &mut SegmentWriteBuffer,
+    part_file: &Arc<File>,
+    runtime: &Arc<Mutex<PlannerRuntime>>,
+    worker_id: &str,
+    segment_id: u32,
+    downgraded_single_stream: bool,
+    config: &TransferConfig,
+    seg_gen: &mut u64,
+    target_end: &mut u64,
+    split_aborted: &mut bool,
+    on_progress: &Arc<P>,
+) -> Result<(), ErrorDetail>
+where
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if downgraded_single_stream {
+        let Some((start_off, taken, write_len)) = buf.take_write_slice(None) else {
+            return Ok(());
+        };
+        let file_clone = Arc::clone(part_file);
+        let returned = tokio::task::spawn_blocking(move || {
+            write_all_at_offset(&file_clone, start_off, &taken[..write_len])?;
+            Ok::<Vec<u8>, ErrorDetail>(taken)
+        })
+        .await
+        .map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Disk write task panicked: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })??;
+        let _ = buf.restore_after_write(returned, start_off + write_len as u64);
+        return Ok(());
+    }
+
+    // Verify ownership & latest bounds BEFORE writing so an evicted worker never clobbers a rescuer.
+    let max_end = {
+        let rt = runtime.lock().unwrap();
+        if rt.planner.segment_owner(segment_id) != Some(worker_id) {
+            *split_aborted = true;
+            buf.discard();
+            return Ok(());
+        }
+        if let Some((latest_gen, _, latest_end)) = rt.planner.segment_bounds(segment_id) {
+            if latest_gen != *seg_gen {
+                *seg_gen = latest_gen;
+                *target_end = latest_end;
+            }
+        }
+        *target_end
+    };
+    if max_end <= buf.flushed_offset().0 {
+        *split_aborted = true;
+        buf.discard();
+        return Ok(());
+    }
+    let Some((start_off, taken, write_len)) = buf.take_write_slice(Some(max_end)) else {
+        *split_aborted = true;
+        return Ok(());
+    };
+    let file_clone = Arc::clone(part_file);
+    let returned = tokio::task::spawn_blocking(move || {
+        write_all_at_offset(&file_clone, start_off, &taken[..write_len])?;
+        Ok::<Vec<u8>, ErrorDetail>(taken)
+    })
+    .await
+    .map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Disk write task panicked: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })??;
+    let flushed = buf.restore_after_write(returned, start_off + write_len as u64);
+
+    let mut emit_progress = None;
+    let mut pending_checkpoint = None;
+    {
+        let mut rt = runtime.lock().unwrap();
+        match commit_flushed_progress(&mut rt, worker_id, segment_id, *seg_gen, flushed) {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::RevisionConflict => {
+                if rt.planner.segment_owner(segment_id) == Some(worker_id)
+                    && let Some((new_gen, _, new_end)) = rt.planner.segment_bounds(segment_id)
+                {
+                    *seg_gen = new_gen;
+                    *target_end = new_end;
+                    if flushed.0 <= *target_end {
+                        let _ = commit_flushed_progress(
+                            &mut rt,
+                            worker_id,
+                            segment_id,
+                            *seg_gen,
+                            flushed,
+                        );
+                    }
+                }
+                *split_aborted = true;
+            }
+            Err(e) => return Err(e),
+        }
+        rt.sync_live_controls();
+
+        let committed = rt.planner.total_committed_bytes();
+        let now = Instant::now();
+        if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
+            rt.last_progress_emit = now;
+            let win_dt = now.duration_since(rt.speed_window_at).as_secs_f64();
+            let speed_bps = if win_dt >= 0.25 {
+                let win_bytes = committed.saturating_sub(rt.speed_window_bytes);
+                let bps = ((win_bytes as f64) / win_dt) as u64;
+                if win_dt >= 1.5 {
+                    rt.speed_window_at = now;
+                    rt.speed_window_bytes = committed;
+                }
+                rt.last_speed_bps = bps;
+                bps
+            } else if rt.last_speed_bps > 0 {
+                rt.last_speed_bps
+            } else {
+                let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+                let delta = committed.saturating_sub(rt.resumed_from_bytes);
+                ((delta as f64) / elapsed) as u64
+            };
+            emit_progress = Some(TransferProgress {
+                bytes_received: committed,
+                total_bytes: rt.validator.total_bytes,
+                speed_bps,
+                active_segments: rt.active_workers,
+            });
+        }
+        let min_ckpt_ms = if config.checkpoint_interval_bytes >= DEFAULT_CHECKPOINT_INTERVAL_BYTES {
+            PERIODIC_CHECKPOINT_MIN_INTERVAL_MS
+        } else {
+            0
+        };
+        if committed.saturating_sub(rt.last_checkpoint_bytes) >= config.checkpoint_interval_bytes
+            && now.duration_since(rt.last_checkpoint_at) >= Duration::from_millis(min_ckpt_ms)
+        {
+            rt.generation += 1;
+            rt.last_checkpoint_bytes = committed;
+            rt.last_checkpoint_at = now;
+            pending_checkpoint = Some((build_runtime_checkpoint(&rt), rt.state_path.clone()));
+        }
+    }
+
+    if let Some((ckpt, state_path)) = pending_checkpoint {
+        tokio::task::spawn_blocking(move || {
+            let _ = ckpt.save_periodic_if_newer(&state_path);
+        });
+    }
+    if let Some(p) = emit_progress {
+        on_progress(p);
+    }
+    Ok(())
+}
+
 async fn run_segment_worker<P, F>(
     worker_id: String,
     preassigned_lease: Option<crate::planner::SegmentLease>,
@@ -1382,7 +1718,7 @@ where
             });
         }
 
-        let (lease, baseline_validator, has_nonzero) = {
+        let (lease, baseline_validator, has_nonzero, live_ctrl) = {
             let mut rt = runtime.lock().unwrap();
             let next_lease = match pending_lease.take() {
                 Some(l) => Some(l),
@@ -1393,7 +1729,9 @@ where
             };
             rt.active_workers += 1;
             let has_nonzero = rt.planner.has_committed_nonzero_segments();
-            (lease, rt.validator.clone(), has_nonzero)
+            let live_ctrl = rt.register_live_control(lease.segment_id, &worker_id, lease.end);
+            rt.sync_live_controls();
+            (lease, rt.validator.clone(), has_nonzero, live_ctrl)
         };
 
         let mut seg_gen = lease.generation;
@@ -1533,15 +1871,17 @@ where
             }
         };
 
-        let part_file = OpenOptions::new()
-            .write(true)
-            .open(&part_path)
-            .map_err(|e| ErrorDetail {
-                code: ErrorCode::DiskFull,
-                message: format!("Failed to open part file for segment write: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
+        let part_file = Arc::new(
+            OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .map_err(|e| ErrorDetail {
+                    code: ErrorCode::DiskFull,
+                    message: format!("Failed to open part file for segment write: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?,
+        );
 
         let effective_buf_limit = SEGMENT_WRITE_BUFFER_BYTES
             .min((config.checkpoint_interval_bytes as usize).max(16 * 1024))
@@ -1555,135 +1895,26 @@ where
         let mut received_this_resp = 0u64;
         let mut split_aborted = false;
 
-        // Flush helper: writes buffered bytes to disk ONLY if still owned, clamped to current target_end,
-        // and commits the typed `FlushedOffset` to the planner strictly AFTER the OS write succeeds.
-        let flush_and_commit = |buf: &mut SegmentWriteBuffer,
-                                cur_gen: &mut u64,
-                                cur_end: &mut u64,
-                                aborted: &mut bool|
-         -> Result<(Option<TransferProgress>, Option<(TransferCheckpoint, PathBuf)>), ErrorDetail> {
-            if buf.is_empty() {
-                return Ok((None, None));
-            }
-            if downgraded_single_stream {
-                let _ = buf.flush_up_to(&part_file, None)?;
-                return Ok((None, None));
-            }
-            // Verify ownership & latest bounds BEFORE writing so an evicted worker never clobbers a rescuer.
-            let max_end = {
-                let rt = runtime.lock().unwrap();
-                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
-                    *aborted = true;
-                    buf.discard();
-                    return Ok((None, None));
-                }
-                if let Some((latest_gen, _, latest_end)) = rt.planner.segment_bounds(lease.segment_id) {
-                    if latest_gen != *cur_gen {
-                        *cur_gen = latest_gen;
-                        *cur_end = latest_end;
-                    }
-                }
-                *cur_end
-            };
-            if max_end <= buf.flushed_offset().0 {
-                *aborted = true;
-                buf.discard();
-                return Ok((None, None));
-            }
-            let flushed = buf.flush_up_to(&part_file, Some(max_end))?;
-
-            let mut emit_progress = None;
-            let mut pending_checkpoint = None;
-            {
-                let mut rt = runtime.lock().unwrap();
-                match commit_flushed_progress(
-                    &mut rt,
-                    &worker_id,
-                    lease.segment_id,
-                    *cur_gen,
-                    flushed,
-                ) {
-                    Ok(()) => {}
-                    Err(e) if e.code == ErrorCode::RevisionConflict => {
-                        if rt.planner.segment_owner(lease.segment_id) == Some(worker_id.as_str())
-                            && let Some((new_gen, _, new_end)) =
-                                rt.planner.segment_bounds(lease.segment_id)
-                        {
-                            *cur_gen = new_gen;
-                            *cur_end = new_end;
-                            if flushed.0 <= *cur_end {
-                                let _ = commit_flushed_progress(
-                                    &mut rt,
-                                    &worker_id,
-                                    lease.segment_id,
-                                    *cur_gen,
-                                    flushed,
-                                );
-                            }
-                        }
-                        *aborted = true;
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                let committed = rt.planner.total_committed_bytes();
-                let now = Instant::now();
-                if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
-                    rt.last_progress_emit = now;
-                    let win_dt = now.duration_since(rt.speed_window_at).as_secs_f64();
-                    let speed_bps = if win_dt >= 0.25 {
-                        let win_bytes = committed.saturating_sub(rt.speed_window_bytes);
-                        let bps = ((win_bytes as f64) / win_dt) as u64;
-                        if win_dt >= 1.5 {
-                            rt.speed_window_at = now;
-                            rt.speed_window_bytes = committed;
-                        }
-                        rt.last_speed_bps = bps;
-                        bps
-                    } else if rt.last_speed_bps > 0 {
-                        rt.last_speed_bps
-                    } else {
-                        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
-                        let delta = committed.saturating_sub(rt.resumed_from_bytes);
-                        ((delta as f64) / elapsed) as u64
-                    };
-                    emit_progress = Some(TransferProgress {
-                        bytes_received: committed,
-                        total_bytes: rt.validator.total_bytes,
-                        speed_bps,
-                        active_segments: rt.active_workers,
-                    });
-                }
-                let min_ckpt_ms = if config.checkpoint_interval_bytes >= DEFAULT_CHECKPOINT_INTERVAL_BYTES {
-                    PERIODIC_CHECKPOINT_MIN_INTERVAL_MS
-                } else {
-                    0
-                };
-                if committed.saturating_sub(rt.last_checkpoint_bytes)
-                    >= config.checkpoint_interval_bytes
-                    && now.duration_since(rt.last_checkpoint_at)
-                        >= Duration::from_millis(min_ckpt_ms)
-                {
-                    rt.generation += 1;
-                    rt.last_checkpoint_bytes = committed;
-                    rt.last_checkpoint_at = now;
-                    pending_checkpoint = Some((build_runtime_checkpoint(&rt), rt.state_path.clone()));
-                }
-            }
-            Ok((emit_progress, pending_checkpoint))
-        };
-
         loop {
             if cancel_flag.load(Ordering::Acquire) {
-                let _ = flush_and_commit(
+                let _ = flush_segment_buffer(
                     &mut write_buf,
+                    &part_file,
+                    &runtime,
+                    &worker_id,
+                    lease.segment_id,
+                    downgraded_single_stream,
+                    &config,
                     &mut seg_gen,
                     &mut target_end,
                     &mut split_aborted,
-                );
+                    &on_progress,
+                )
+                .await;
                 let mut rt = runtime.lock().unwrap();
                 rt.planner.release_worker(lease.segment_id, &worker_id);
                 rt.active_workers = rt.active_workers.saturating_sub(1);
+                rt.sync_live_controls();
                 return Err(ErrorDetail {
                     code: ErrorCode::Cancelled,
                     message: "Download paused or cancelled".to_string(),
@@ -1704,19 +1935,12 @@ where
             let slice_len = if downgraded_single_stream {
                 chunk.len()
             } else {
-                let rt = runtime.lock().unwrap();
-                if rt.planner.segment_owner(lease.segment_id) != Some(worker_id.as_str()) {
+                // Lock-free per-chunk bounds & eviction check; authoritative mutex fence runs on flush.
+                if live_ctrl.evicted.load(Ordering::Acquire) {
                     split_aborted = true;
                     break;
                 }
-                if let Some((latest_gen, _, latest_end)) =
-                    rt.planner.segment_bounds(lease.segment_id)
-                {
-                    if latest_gen != seg_gen {
-                        seg_gen = latest_gen;
-                        target_end = latest_end;
-                    }
-                }
+                target_end = live_ctrl.target_end.load(Ordering::Acquire);
                 let rem = target_end.saturating_sub(write_buf.buffered_end());
                 if rem == 0 {
                     split_aborted = true;
@@ -1739,20 +1963,20 @@ where
 
             if should_flush {
                 last_flush_at = Instant::now();
-                let (emit_progress, pending_checkpoint) = flush_and_commit(
+                flush_segment_buffer(
                     &mut write_buf,
+                    &part_file,
+                    &runtime,
+                    &worker_id,
+                    lease.segment_id,
+                    downgraded_single_stream,
+                    &config,
                     &mut seg_gen,
                     &mut target_end,
                     &mut split_aborted,
-                )?;
-                if let Some((ckpt, state_path)) = pending_checkpoint {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = ckpt.save_durable_if_newer(&state_path);
-                    });
-                }
-                if let Some(p) = emit_progress {
-                    on_progress(p);
-                }
+                    &on_progress,
+                )
+                .await?;
             }
 
             if split_aborted || (!downgraded_single_stream && write_buf.buffered_end() >= target_end) {
@@ -1760,20 +1984,20 @@ where
             }
         }
 
-        let (final_prog, final_ckpt) = flush_and_commit(
+        flush_segment_buffer(
             &mut write_buf,
+            &part_file,
+            &runtime,
+            &worker_id,
+            lease.segment_id,
+            downgraded_single_stream,
+            &config,
             &mut seg_gen,
             &mut target_end,
             &mut split_aborted,
-        )?;
-        if let Some((ckpt, state_path)) = final_ckpt {
-            tokio::task::spawn_blocking(move || {
-                let _ = ckpt.save_durable_if_newer(&state_path);
-            });
-        }
-        if let Some(p) = final_prog {
-            on_progress(p);
-        }
+            &on_progress,
+        )
+        .await?;
 
         if !split_aborted && !downgraded_single_stream {
             if let Some(exp_len) = expected_resp_len {
@@ -1991,6 +2215,7 @@ where
         seg.active_worker = None;
         seg.endgame_shadow_worker = None;
         seg.slow_since_elapsed_ms = None;
+        rt.sync_live_controls();
 
         let committed_total = rt.planner.total_committed_bytes();
         let now = Instant::now();
@@ -2065,7 +2290,8 @@ where
         retry_after_ms: None,
     })?;
     let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, raw_file);
-    let mut hasher = Sha256::new();
+    let do_hash = config.compute_sha256 || config.expected_sha256.is_some();
+    let mut hasher = do_hash.then(Sha256::new);
     let mut written = 0u64;
     let started_at = Instant::now();
     let mut last_emit = Instant::now();
@@ -2085,7 +2311,9 @@ where
                 retryable: false,
                 retry_after_ms: None,
             })?;
-            hasher.update(slice);
+            if let Some(ref mut h) = hasher {
+                h.update(slice);
+            }
             written += granted as u64;
             pos += granted;
         }
@@ -2129,7 +2357,11 @@ where
         speed_bps: ((written as f64) / started_at.elapsed().as_secs_f64().max(0.05)) as u64,
         active_segments: 0,
     });
-    Ok((written, total_bytes, hex::encode(hasher.finalize())))
+    Ok((
+        written,
+        total_bytes,
+        hasher.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+    ))
 }
 
 /// Rejects headless DASH/fMP4 media segments (starting directly with `moof`/`styp` instead of `ftyp`)
@@ -2372,6 +2604,7 @@ where
                 retryable: false,
                 retry_after_ms: None,
             })?;
+        try_mark_sparse_file(&part_file);
         part_file.set_len(total_bytes).map_err(|e| ErrorDetail {
             code: ErrorCode::DiskFull,
             message: format!("Failed to allocate {} bytes for part file: {}", total_bytes, e),
@@ -2407,6 +2640,7 @@ where
         speed_window_at: now_init,
         speed_window_bytes: resumed_from_bytes,
         last_speed_bps: 0,
+        live_controls: HashMap::new(),
     }));
 
     let mut join_set = JoinSet::new();
@@ -2518,14 +2752,19 @@ where
                     return;
                 }
                 let wid = format!("rescue-{}", *seq);
-                rt.planner
+                let res = rt
+                    .planner
                     .rescue_slow_segment(
                         wid,
                         elapsed_ms,
                         config.slow_rescue_grace_ms,
                         config.min_block_bytes,
                     )
-                    .map(|l| (l.active_worker.clone().unwrap(), l))
+                    .map(|l| (l.active_worker.clone().unwrap(), l));
+                if res.is_some() {
+                    rt.sync_live_controls();
+                }
+                res
             };
             if let Some((wid, lease)) = rescue_lease {
                 *seq += 1;
@@ -2739,11 +2978,26 @@ where
         let rt = runtime.lock().unwrap();
         rt.planner.verify_complete_coverage()?;
     }
-    let _ = shared_part_file.sync_data();
-    drop(shared_part_file);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = shared_part_file.sync_data();
+    })
+    .await;
 
     let final_bytes = runtime.lock().unwrap().planner.total_bytes;
-    let actual_sha = stream_sha256_file(&part_path)?;
+    let do_hash = config.compute_sha256 || config.expected_sha256.is_some();
+    let actual_sha = if do_hash {
+        let hash_path = part_path.clone();
+        tokio::task::spawn_blocking(move || stream_sha256_file(&hash_path))
+            .await
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("SHA-256 verification task panicked: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })??
+    } else {
+        String::new()
+    };
     if let Err(err) = validate_mp4_not_headless_dash_fragment(&part_path, &clean_name) {
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&state_path);

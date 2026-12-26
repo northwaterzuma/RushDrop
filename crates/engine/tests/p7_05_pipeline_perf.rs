@@ -214,3 +214,124 @@ async fn p7_05_concurrent_small_file_pipeline_speedup() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn opt_in_sha256_skips_rehash_and_periodic_checkpoint_stays_monotonic() {
+    let payload: Arc<Vec<u8>> =
+        Arc::new((0..(1024 * 1024)).map(|i| ((i * 17 + 3) % 251) as u8).collect());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_payload = Arc::clone(&payload);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let p = Arc::clone(&srv_payload);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req.lines().next().unwrap_or("").starts_with("HEAD ");
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    let total = p.len();
+                    if let Some(r) =
+                        range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                        && let Some((s, e)) = r.split_once('-')
+                    {
+                        let start = s.parse::<usize>().unwrap_or(0);
+                        let end = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"nohash-etag\"\r\nConnection: keep-alive\r\n\r\n",
+                            end - start + 1,
+                            start,
+                            end,
+                            total
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if !is_head && sock.write_all(&p[start..=end]).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"nohash-etag\"\r\nConnection: keep-alive\r\n\r\n",
+                        total
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if !is_head && sock.write_all(&p).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = temp_dir("p705-nohash");
+    let mut cfg = TransferConfig::new(
+        "p705-nohash-task",
+        format!("http://127.0.0.1:{}/nohash.bin", addr.port()),
+        dir.clone(),
+        "nohash.bin",
+    );
+    cfg.max_connections = 4;
+    cfg.min_block_bytes = 256 * 1024;
+    cfg.compute_sha256 = false;
+
+    let res = execute_http_download(
+        cfg,
+        SharedRateLimiter::new(0),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |_| {},
+    )
+    .await
+    .expect("download with compute_sha256=false must succeed");
+
+    assert!(res.sha256.is_empty(), "expected skipped sha256 when opt-out");
+    assert_eq!(res.bytes_received, payload.len() as u64);
+    assert_eq!(std::fs::read(&res.final_path).unwrap(), *payload);
+
+    // Periodic checkpoint monotonicity without syncing .part
+    let state_path = dir.join("periodic.rcstate");
+    let ckpt_v2 = mdm_engine::TransferCheckpoint {
+        schema_version: mdm_ipc::CURRENT_SCHEMA_VERSION,
+        task_id: "t-p".to_string(),
+        checkpoint_generation: 2,
+        source_validator: mdm_engine::SourceValidator::from_headers(
+            Some("\"etag\""),
+            None,
+            Some(1024),
+            None,
+        ),
+        total_bytes: Some(1024),
+        part_path: dir.join("missing.part").to_string_lossy().to_string(),
+        final_path: dir.join("final.bin").to_string_lossy().to_string(),
+        synced_intervals: vec![mdm_engine::ByteInterval { start: 0, end: 512 }],
+        expected_sha256: None,
+    };
+    let mut ckpt_v1 = ckpt_v2.clone();
+    ckpt_v1.checkpoint_generation = 1;
+    assert!(ckpt_v2.save_periodic_if_newer(&state_path).unwrap());
+    assert!(!ckpt_v1.save_periodic_if_newer(&state_path).unwrap());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

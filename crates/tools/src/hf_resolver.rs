@@ -383,37 +383,12 @@ pub async fn fetch_hf_repo_files(
     }
     api_url.push_str("?recursive=1");
 
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(30));
-    match network_mode.trim().to_ascii_lowercase().as_str() {
-        "direct" => builder = builder.no_proxy(),
-        "manual" | "proxy" => {
-            let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(ErrorDetail {
-                    code: ErrorCode::NetworkError,
-                    message: "Manual network mode requires a valid proxy URL".to_string(),
-                    retryable: false,
-                    retry_after_ms: None,
-                });
-            };
-            let norm = mdm_engine::normalize_proxy_url_for_remote_dns(p);
-            let proxy = reqwest::Proxy::all(&norm).map_err(|e| ErrorDetail {
-                code: ErrorCode::NetworkError,
-                message: format!("Invalid proxy URL: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-            builder = builder.no_proxy().proxy(proxy);
-        }
-        _ => {}
-    }
-    let client = builder.build().map_err(|e| ErrorDetail {
-        code: ErrorCode::InternalError,
-        message: format!("Failed to build HF HTTP client: {}", e),
-        retryable: false,
-        retry_after_ms: None,
-    })?;
+    let client = mdm_engine::pooled_general_http_client(
+        network_mode,
+        proxy_url,
+        Some(30_000),
+        true,
+    )?;
 
     let mut req = client.get(&api_url).header("User-Agent", "RushDrop/0.7");
     if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {

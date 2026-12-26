@@ -152,15 +152,9 @@ impl RustCatchDesktopApp {
         Ok(())
     }
 
-    pub fn drain_ipc_requests(&mut self) -> bool {
-        self.drain_aria2_rpc_calls();
-        let calls: Vec<PendingIpcCall> = self
-            .ipc_rx
-            .as_ref()
-            .map(|rx| rx.try_iter().collect())
-            .unwrap_or_default();
-        for call in calls {
-            if call.request.command == "media.formats" {
+    fn try_spawn_async_ipc(&self, call: PendingIpcCall) -> Option<PendingIpcCall> {
+        match call.request.command.as_str() {
+            "media.formats" => {
                 let Some(url) = call
                     .request
                     .args
@@ -175,7 +169,7 @@ impl RustCatchDesktopApp {
                         ErrorCode::InvalidRequest,
                         "Missing 'url'",
                     ));
-                    continue;
+                    return None;
                 };
                 let referer = call
                     .request
@@ -204,8 +198,322 @@ impl RustCatchDesktopApp {
                     };
                     let _ = call.reply_tx.send(resp);
                 });
-                continue;
+                None
             }
+            "hf.inspect" => {
+                let (target, inc, exc) = match self.resolve_hf_target_from_args(&call.request.args)
+                {
+                    Ok(v) => v,
+                    Err(resp) => {
+                        let _ = call.reply_tx.send(resp);
+                        return None;
+                    }
+                };
+                let token = self
+                    .state_store
+                    .as_ref()
+                    .and_then(|s| crate::store::load_hf_token(s.root_dir()));
+                let worker = self.worker.clone();
+                let net_mode = self.network_mode.clone();
+                let proxy = self.proxy_url.clone();
+                std::thread::spawn(move || {
+                    let resp = match worker.run_hf_inspect_blocking(
+                        &target,
+                        token.as_deref(),
+                        &net_mode,
+                        proxy.as_deref(),
+                    ) {
+                        Ok(list) => {
+                            let files = mdm_tools::filter_hf_files(list, &inc, &exc);
+                            let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+                            IpcResponse::ok(serde_json::json!({
+                                "repo_id": target.repo_id,
+                                "repo_type": target.repo_type.as_str(),
+                                "revision": target.revision,
+                                "endpoint": target.endpoint,
+                                "file_count": files.len(),
+                                "total_bytes": total_bytes,
+                                "files": files,
+                            }))
+                        }
+                        Err(err) => err_response(err),
+                    };
+                    let _ = call.reply_tx.send(resp);
+                });
+                None
+            }
+            "network.test" => {
+                let args = &call.request.args;
+                let mode_raw = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(self.network_mode.as_str());
+                if !matches!(mode_raw.trim(), "system" | "manual" | "direct" | "proxy") {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Invalid mode: expected system|manual|direct",
+                    ));
+                    return None;
+                }
+                let mode = mdm_engine::normalize_network_mode(mode_raw);
+                let proxy = args
+                    .get("proxy")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.proxy_url.clone());
+                if mode == "manual" && proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Manual network mode requires --proxy <url>",
+                    ));
+                    return None;
+                }
+                let target_url = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(mdm_engine::DEFAULT_CONNECTIVITY_TEST_URL);
+                let Ok(parsed_url) = url::Url::parse(target_url) else {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "Invalid test URL '{}'",
+                            mdm_ipc::redact_sensitive_url(target_url)
+                        ),
+                    ));
+                    return None;
+                };
+                if !matches!(parsed_url.scheme(), "http" | "https") {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Invalid test URL (only http/https supported)",
+                    ));
+                    return None;
+                }
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5000)
+                    .clamp(100, 15_000);
+                let url_owned = parsed_url.to_string();
+                let worker = self.worker.clone();
+                let log_store = Arc::clone(&self.log_store);
+                std::thread::spawn(move || {
+                    let result = worker.run_network_test_blocking(
+                        &mode,
+                        proxy.as_deref(),
+                        &url_owned,
+                        timeout_ms,
+                    );
+                    log_store.append_daemon(
+                        if result.ok { "info" } else { "error" },
+                        "network_test",
+                        &format!(
+                            "mode={} proxy={} target={} ok={} status={:?} latency_ms={} err={:?}",
+                            result.effective_mode,
+                            result.redacted_proxy.as_deref().unwrap_or("none"),
+                            result.target_url,
+                            result.ok,
+                            result.status_code,
+                            result.latency_ms,
+                            result.error
+                        ),
+                    );
+                    let data = serde_json::to_value(&result).unwrap_or_default();
+                    let resp = if result.ok {
+                        IpcResponse::ok(data)
+                    } else {
+                        IpcResponse {
+                            ok: false,
+                            exit_code: 10,
+                            data: Some(data),
+                            error: Some(ErrorDetail {
+                                code: ErrorCode::NetworkError,
+                                message: result
+                                    .error
+                                    .unwrap_or_else(|| "Network connectivity test failed".to_string()),
+                                retryable: true,
+                                retry_after_ms: None,
+                            }),
+                        }
+                    };
+                    let _ = call.reply_tx.send(resp);
+                });
+                None
+            }
+            "zip.preview" => {
+                let args = &call.request.args;
+                let Some(raw_url) = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(str::to_string)
+                else {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Missing 'url'",
+                    ));
+                    return None;
+                };
+                let (mode, proxy) = match self.resolve_network_override(args) {
+                    Ok(v) => v,
+                    Err(r) => {
+                        let _ = call.reply_tx.send(r);
+                        return None;
+                    }
+                };
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15_000)
+                    .clamp(100, 60_000);
+                let worker = self.worker.clone();
+                let log_store = Arc::clone(&self.log_store);
+                std::thread::spawn(move || {
+                    let resp = match worker.run_zip_preview_blocking(
+                        &raw_url,
+                        &mode,
+                        proxy.as_deref(),
+                        timeout_ms,
+                    ) {
+                        Ok(preview) => {
+                            log_store.append_daemon(
+                                "info",
+                                "zip_preview",
+                                &format!(
+                                    "url={} total={} fetched={} entries={} zip64={}",
+                                    preview.url_redacted,
+                                    preview.total_archive_bytes,
+                                    preview.bytes_fetched,
+                                    preview.entry_count,
+                                    preview.is_zip64
+                                ),
+                            );
+                            IpcResponse::ok(serde_json::to_value(preview).unwrap_or_default())
+                        }
+                        Err(err) => {
+                            log_store.append_daemon(
+                                "error",
+                                "zip_preview",
+                                &format!("{:?}: {}", err.code, err.message),
+                            );
+                            err_response(err)
+                        }
+                    };
+                    let _ = call.reply_tx.send(resp);
+                });
+                None
+            }
+            "zip.extract" => {
+                let args = &call.request.args;
+                let Some(raw_url) = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(str::to_string)
+                else {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Missing 'url'",
+                    ));
+                    return None;
+                };
+                let Some(entry_name) = args
+                    .get("entry")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Missing 'entry'",
+                    ));
+                    return None;
+                };
+                let (mode, proxy) = match self.resolve_network_override(args) {
+                    Ok(v) => v,
+                    Err(r) => {
+                        let _ = call.reply_tx.send(r);
+                        return None;
+                    }
+                };
+                let out_dir = args
+                    .get("out_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(self.effective_download_dir()));
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30_000)
+                    .clamp(100, 120_000);
+                let worker = self.worker.clone();
+                let log_store = Arc::clone(&self.log_store);
+                std::thread::spawn(move || {
+                    let resp = match worker.run_zip_extract_blocking(
+                        &raw_url,
+                        &entry_name,
+                        &out_dir,
+                        &mode,
+                        proxy.as_deref(),
+                        timeout_ms,
+                    ) {
+                        Ok(extracted) => {
+                            log_store.append_daemon(
+                                "info",
+                                "zip_extract",
+                                &format!(
+                                    "url={} entry={} fetched={} out={} sha256={}",
+                                    extracted.url_redacted,
+                                    extracted.entry_name,
+                                    extracted.compressed_bytes_fetched,
+                                    extracted.output_path,
+                                    extracted.sha256
+                                ),
+                            );
+                            IpcResponse::ok(serde_json::to_value(extracted).unwrap_or_default())
+                        }
+                        Err(err) => {
+                            log_store.append_daemon(
+                                "error",
+                                "zip_extract",
+                                &format!("{:?}: {}", err.code, err.message),
+                            );
+                            err_response(err)
+                        }
+                    };
+                    let _ = call.reply_tx.send(resp);
+                });
+                None
+            }
+            _ => Some(call),
+        }
+    }
+
+    pub fn drain_ipc_requests(&mut self) -> bool {
+        self.drain_aria2_rpc_calls();
+        let calls: Vec<PendingIpcCall> = self
+            .ipc_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for call in calls {
+            let Some(call) = self.try_spawn_async_ipc(call) else {
+                continue;
+            };
             let (resp, should_shutdown) = self.handle_ipc_request(&call.request);
             let _ = call.reply_tx.send(resp);
             if should_shutdown {
@@ -239,15 +547,18 @@ impl RustCatchDesktopApp {
                         | "cookies.clear"
                         | "doctor"
                 );
-            let resp = if base_allowed || nas_allowed {
-                self.handle_ipc_request(&call.request).0
-            } else {
-                IpcResponse::err(
+            if !(base_allowed || nas_allowed) {
+                let _ = call.reply_tx.send(IpcResponse::err(
                     4,
                     ErrorCode::PermissionDenied,
                     "Command is not permitted via LAN Web Drop",
-                )
+                ));
+                continue;
+            }
+            let Some(call) = self.try_spawn_async_ipc(call) else {
+                continue;
             };
+            let resp = self.handle_ipc_request(&call.request).0;
             let _ = call.reply_tx.send(resp);
         }
         self.sync_fast_ipc_snapshot();
@@ -1346,21 +1657,12 @@ impl RustCatchDesktopApp {
             .state_store
             .as_ref()
             .and_then(|s| crate::store::load_hf_token(s.root_dir()));
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return IpcResponse::err(10, ErrorCode::InternalError, e.to_string());
-            }
-        };
-        let fetched = rt.block_on(mdm_tools::fetch_hf_repo_files(
+        let fetched = self.worker.run_hf_inspect_blocking(
             &target,
             token.as_deref(),
             &self.network_mode,
             self.proxy_url.as_deref(),
-        ));
+        );
         let files = match fetched {
             Ok(list) => mdm_tools::filter_hf_files(list, &inc, &exc),
             Err(err) => return err_response(err),

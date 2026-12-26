@@ -389,21 +389,7 @@ impl eframe::App for RustCatchDesktopApp {
             },
         );
         let global_limit = self.worker.global_rate_limit();
-        let tray_tip = if active_count > 0 {
-            format!(
-                "RushDrop - 活跃: {} | 速度: {}",
-                active_count,
-                format_speed(total_speed)
-            )
-        } else {
-            format!("RushDrop - 就绪 ({} 个任务)", self.coordinator.tasks.len())
-        };
-        if tray_tip != self.last_tray_tip {
-            self.last_tray_tip = tray_tip.clone();
-            if let Some(ref tray) = self.tray_handle {
-                tray.update_tooltip(&tray_tip);
-            }
-        }
+        self.maybe_update_tray_tooltip(active_count, total_speed);
 
         egui::TopBottomPanel::bottom("idm_status_bar")
             .exact_height(24.0)

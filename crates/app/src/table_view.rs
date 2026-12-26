@@ -120,6 +120,8 @@ pub struct TaskTableState {
     pub search_query: String,
     pub anchor_task_id: Option<String>,
     pub speed_history: HashMap<String, VecDeque<u64>>,
+    cached_key: Option<(u64, String, String, TaskSortColumn, SortDirection)>,
+    cached_visible_ids: Vec<String>,
 }
 
 impl Default for TaskTableState {
@@ -131,8 +133,47 @@ impl Default for TaskTableState {
             search_query: String::new(),
             anchor_task_id: None,
             speed_history: HashMap::new(),
+            cached_key: None,
+            cached_visible_ids: Vec::new(),
         }
     }
+}
+
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ab = a.bytes().map(|c| c.to_ascii_lowercase());
+    let mut bb = b.bytes().map(|c| c.to_ascii_lowercase());
+    loop {
+        match (ab.next(), bb.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.cmp(&y);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+fn tasks_fingerprint(tasks: &BTreeMap<String, TaskRecord>, sort_col: TaskSortColumn) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, v: u64| {
+        *hash ^= v;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, tasks.len() as u64);
+    for t in tasks.values() {
+        mix(&mut h, t.revision);
+        mix(&mut h, t.state as u8 as u64);
+        match sort_col {
+            TaskSortColumn::Speed => mix(&mut h, t.speed_bps),
+            TaskSortColumn::Size => mix(&mut h, t.total_bytes.unwrap_or(t.bytes_received)),
+            _ => {}
+        }
+    }
+    h
 }
 
 impl TaskTableState {
@@ -199,11 +240,9 @@ pub fn build_sorted_visible_ids(
 
     matched.sort_by(|a, b| {
         let ord = match sort_col {
-            TaskSortColumn::Name => a
-                .output
-                .file_name_hint
-                .to_ascii_lowercase()
-                .cmp(&b.output.file_name_hint.to_ascii_lowercase()),
+            TaskSortColumn::Name => {
+                cmp_ascii_ignore_case(&a.output.file_name_hint, &b.output.file_name_hint)
+            }
             TaskSortColumn::Size => {
                 let sa = a.total_bytes.unwrap_or(a.bytes_received);
                 let sb = b.total_bytes.unwrap_or(b.bytes_received);
@@ -286,13 +325,33 @@ pub fn show_task_table(
     let dark_mode = ui.visuals().dark_mode;
     let pal = palette_for_ui(ui);
     let ppp = ui.ctx().pixels_per_point();
-    let visible_ids = build_sorted_visible_ids(
-        tasks,
-        selected_category,
-        &table_state.search_query,
-        table_state.sort_column,
-        table_state.sort_direction,
+    let fp = tasks_fingerprint(tasks, table_state.sort_column);
+    let cache_hit = table_state.cached_key.as_ref().is_some_and(
+        |(k_fp, k_cat, k_q, k_col, k_dir)| {
+            *k_fp == fp
+                && k_cat == selected_category
+                && k_q == &table_state.search_query
+                && *k_col == table_state.sort_column
+                && *k_dir == table_state.sort_direction
+        },
     );
+    if !cache_hit {
+        table_state.cached_visible_ids = build_sorted_visible_ids(
+            tasks,
+            selected_category,
+            &table_state.search_query,
+            table_state.sort_column,
+            table_state.sort_direction,
+        );
+        table_state.cached_key = Some((
+            fp,
+            selected_category.to_string(),
+            table_state.search_query.clone(),
+            table_state.sort_column,
+            table_state.sort_direction,
+        ));
+    }
+    let visible_ids = std::mem::take(&mut table_state.cached_visible_ids);
 
     let avail_width = ui.available_width().max(520.0);
     let fixed_sum: f32 = table_state.col_widths[0..5].iter().sum();
@@ -416,6 +475,7 @@ pub fn show_task_table(
                 action = Some(AppAction::OpenAddUrl);
             }
         });
+        table_state.cached_visible_ids = visible_ids;
         return action;
     }
 
@@ -701,6 +761,7 @@ pub fn show_task_table(
             });
     });
 
+    table_state.cached_visible_ids = visible_ids;
     action
 }
 

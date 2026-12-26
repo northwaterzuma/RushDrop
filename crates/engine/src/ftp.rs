@@ -105,6 +105,7 @@ pub struct FtpTransferConfig {
     pub mode: FtpTransferMode,
     pub collision_policy: CollisionPolicy,
     pub expected_sha256: Option<String>,
+    pub compute_sha256: bool,
     pub connect_timeout_secs: u64,
     pub io_timeout_secs: u64,
 }
@@ -124,6 +125,7 @@ impl FtpTransferConfig {
             mode: FtpTransferMode::PassiveEpsv,
             collision_policy: CollisionPolicy::Rename,
             expected_sha256: None,
+            compute_sha256: true,
             connect_timeout_secs: 15,
             io_timeout_secs: 30,
         }
@@ -929,7 +931,20 @@ where
     }
 
     if let (Some(total), true) = (remote_size, resume_offset > 0 && remote_size == Some(resume_offset)) {
-        let actual_sha = stream_sha256_file(&part_path)?;
+        let do_hash = config.compute_sha256 || config.expected_sha256.is_some();
+        let actual_sha = if do_hash {
+            let hp = part_path.clone();
+            tokio::task::spawn_blocking(move || stream_sha256_file(&hp))
+                .await
+                .map_err(|e| ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("FTP SHA-256 task panicked: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                })??
+        } else {
+            String::new()
+        };
         if let Some(ref exp) = config.expected_sha256 {
             if &actual_sha != exp {
                 return Err(ErrorDetail {
@@ -1185,7 +1200,20 @@ where
         }
     }
 
-    let actual_sha = stream_sha256_file(&part_path)?;
+    let do_hash = config.compute_sha256 || config.expected_sha256.is_some();
+    let actual_sha = if do_hash {
+        let hp = part_path.clone();
+        tokio::task::spawn_blocking(move || stream_sha256_file(&hp))
+            .await
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("FTP SHA-256 task panicked: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })??
+    } else {
+        String::new()
+    };
     if let Some(ref exp) = config.expected_sha256 {
         if &actual_sha != exp {
             return Err(ErrorDetail {

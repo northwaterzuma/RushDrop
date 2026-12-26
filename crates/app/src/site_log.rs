@@ -1,7 +1,7 @@
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -340,10 +340,12 @@ pub struct RetentionReport {
     pub remaining_bytes: u64,
 }
 
+const MAX_CACHED_LOG_HANDLES: usize = 16;
+
 #[derive(Debug)]
 pub struct SiteLogStore {
     config: SiteLogConfig,
-    write_lock: Mutex<()>,
+    write_handles: Mutex<HashMap<PathBuf, File>>,
 }
 
 impl SiteLogStore {
@@ -352,7 +354,7 @@ impl SiteLogStore {
         let _ = fs::create_dir_all(config.root_dir.join("daemon"));
         Self {
             config,
-            write_lock: Mutex::new(()),
+            write_handles: Mutex::new(HashMap::new()),
         }
     }
 
@@ -414,23 +416,51 @@ impl SiteLogStore {
         let _ = self.append_json_line(&path, &event);
     }
 
+    pub fn close_handle(&self, path: &Path) {
+        if let Ok(mut handles) = self.write_handles.lock() {
+            handles.remove(path);
+        }
+    }
+
     fn append_json_line<T: Serialize>(&self, path: &Path, value: &T) -> std::io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
+        let mut line = serde_json::to_string(value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        let bytes = line.as_bytes();
+
+        let mut handles = self
+            .write_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = handles.get_mut(path) {
+            if existing.write_all(bytes).is_ok() {
+                return Ok(());
+            }
+            handles.remove(path);
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let line = serde_json::to_string(value)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        writeln!(file, "{}", line)?;
-        file.flush()?;
+        file.write_all(bytes)?;
+        if handles.len() >= MAX_CACHED_LOG_HANDLES
+            && let Some(evict_key) = handles.keys().next().cloned()
+        {
+            handles.remove(&evict_key);
+        }
+        handles.insert(path.to_path_buf(), file);
         Ok(())
     }
 
     /// Removes dated `site-dialogue/YYYY-MM-DD` folders older than `max_age_days`
     /// and evicts oldest log files until total size <= `max_total_bytes`.
     pub fn run_retention_cleanup(&self) -> std::io::Result<RetentionReport> {
-        let _guard = self.write_lock.lock().unwrap();
+        let mut handles = self
+            .write_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Release all cached file handles so Windows does not reject deletions with sharing violations.
+        handles.clear();
         let mut removed_dirs = 0usize;
         let mut removed_files = 0usize;
 
@@ -626,5 +656,6 @@ impl SiteDialogueHandle {
         };
         let index_path = self.store.config.root_dir.join("index.jsonl");
         let _ = self.store.append_json_line(&index_path, &index_entry);
+        self.store.close_handle(&self.abs_path);
     }
 }

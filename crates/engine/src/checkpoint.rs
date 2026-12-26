@@ -24,6 +24,14 @@ impl TransferCheckpoint {
     /// Atomically persists the checkpoint only after syncing the part file, temporary state file,
     /// atomic rename, and parent directory metadata.
     pub fn save_durable(&self, state_file_path: &Path) -> Result<(), ErrorDetail> {
+        self.save_durable_with_options(state_file_path, true)
+    }
+
+    fn save_durable_with_options(
+        &self,
+        state_file_path: &Path,
+        sync_part_file: bool,
+    ) -> Result<(), ErrorDetail> {
         if self.schema_version > CURRENT_SCHEMA_VERSION {
             return Err(ErrorDetail {
                 code: ErrorCode::UnsupportedVersion,
@@ -36,21 +44,23 @@ impl TransferCheckpoint {
             });
         }
 
-        // 1. Sync the part file if it exists on disk
-        let part = Path::new(&self.part_path);
-        if part.exists() {
-            let pf = OpenOptions::new().read(true).write(true).open(part).map_err(|e| ErrorDetail {
-                code: ErrorCode::InternalError,
-                message: format!("Failed to open part file for sync: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-            pf.sync_data().map_err(|e| ErrorDetail {
-                code: ErrorCode::InternalError,
-                message: format!("Failed to fsync part file: {}", e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
+        // 1. Sync the part file if requested (skipped for periodic in-flight checkpoints to avoid FlushFileBuffers stalls).
+        if sync_part_file {
+            let part = Path::new(&self.part_path);
+            if part.exists() {
+                let pf = OpenOptions::new().read(true).write(true).open(part).map_err(|e| ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("Failed to open part file for sync: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?;
+                pf.sync_data().map_err(|e| ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("Failed to fsync part file: {}", e),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?;
+            }
         }
 
         // 2. Write and sync temporary state file in the same directory
@@ -102,6 +112,20 @@ impl TransferCheckpoint {
     /// Persists only when newer than the on-disk checkpoint generation, so out-of-order
     /// completion of concurrent worker checkpoints cannot roll recovered state backwards.
     pub fn save_durable_if_newer(&self, state_file_path: &Path) -> Result<bool, ErrorDetail> {
+        self.save_if_newer_inner(state_file_path, true)
+    }
+
+    /// Lightweight periodic checkpoint writer that skips `.part` `sync_data()` (`FlushFileBuffers`)
+    /// during active multi-segment transfers while preserving atomic state-file generation monotonicity.
+    pub fn save_periodic_if_newer(&self, state_file_path: &Path) -> Result<bool, ErrorDetail> {
+        self.save_if_newer_inner(state_file_path, false)
+    }
+
+    fn save_if_newer_inner(
+        &self,
+        state_file_path: &Path,
+        sync_part_file: bool,
+    ) -> Result<bool, ErrorDetail> {
         static CHECKPOINT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = CHECKPOINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(bytes) = fs::read(state_file_path)
@@ -110,7 +134,7 @@ impl TransferCheckpoint {
         {
             return Ok(false);
         }
-        self.save_durable(state_file_path)?;
+        self.save_durable_with_options(state_file_path, sync_part_file)?;
         Ok(true)
     }
 

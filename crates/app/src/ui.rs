@@ -216,6 +216,8 @@ pub struct RustCatchDesktopApp {
     pub tray_handle: Option<crate::tray::SystemTrayHandle>,
     pub tray_rx: Option<Receiver<crate::tray::TrayEvent>>,
     pub last_tray_tip: String,
+    pub last_tray_tip_at: Option<Instant>,
+    pub last_tray_active_nonzero: bool,
     pub category_rules: BTreeMap<String, Vec<String>>,
     pub options_category_rules: BTreeMap<String, String>,
     pub options_proxy_test_url: String,
@@ -364,6 +366,8 @@ impl Default for RustCatchDesktopApp {
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
+            last_tray_tip_at: None,
+            last_tray_active_nonzero: false,
             category_rules: default_category_rules(),
             options_category_rules: default_category_rules()
                 .into_iter()
@@ -632,6 +636,8 @@ impl RustCatchDesktopApp {
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
+            last_tray_tip_at: None,
+            last_tray_active_nonzero: false,
             category_rules: default_category_rules(),
             options_category_rules: default_category_rules()
                 .into_iter()
@@ -2213,6 +2219,37 @@ impl RustCatchDesktopApp {
         }
     }
 
+    /// Updates the OS tray tooltip immediately on idle<->active transitions and at most once per second while active.
+    pub fn maybe_update_tray_tooltip(&mut self, active_count: usize, total_speed: u64) {
+        let is_active = active_count > 0;
+        let state_flipped = is_active != self.last_tray_active_nonzero;
+        let throttled = !state_flipped
+            && is_active
+            && self
+                .last_tray_tip_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
+        if throttled {
+            return;
+        }
+        let tip = if is_active {
+            format!(
+                "RushDrop - 活跃: {} | 速度: {}",
+                active_count,
+                crate::theme::format_speed(total_speed)
+            )
+        } else {
+            format!("RushDrop - 就绪 ({} 个任务)", self.coordinator.tasks.len())
+        };
+        if state_flipped || tip != self.last_tray_tip {
+            self.last_tray_tip = tip.clone();
+            self.last_tray_tip_at = Some(Instant::now());
+            self.last_tray_active_nonzero = is_active;
+            if let Some(ref tray) = self.tray_handle {
+                tray.update_tooltip(&tip);
+            }
+        }
+    }
+
     /// Automatically registers the built-in fixed Chrome/Edge Extension ID on startup
     /// when `RUSHDROP_DISABLE_REGISTRY_WRITES=1` is not set and `rushdrop-nmhost` sits
     /// beside the GUI executable.
@@ -2233,7 +2270,89 @@ impl RustCatchDesktopApp {
             return;
         }
         let extra = self.browser_extension_id.clone();
+        if self.is_official_browser_bridge_up_to_date(&extra) {
+            return;
+        }
         self.install_browser_bridge_from_ui(&extra);
+    }
+
+    fn is_official_browser_bridge_up_to_date(&self, extension_id_raw: &str) -> bool {
+        let extra_ext_id = extension_id_raw.trim().trim_matches('/');
+        let chromium_body =
+            serde_json::to_string_pretty(&self.build_browser_bridge_manifest(extra_ext_id))
+                .unwrap_or_default();
+        let firefox_body =
+            serde_json::to_string_pretty(&self.build_firefox_bridge_manifest(extra_ext_id))
+                .unwrap_or_default();
+        let data_dir = self
+            .state_store
+            .as_ref()
+            .map(|s| s.root_dir().to_path_buf())
+            .unwrap_or_else(crate::store::default_data_directory);
+        let manifest_path = data_dir.join(crate::autostart::NMH_MANIFEST_FILENAME);
+        let firefox_manifest_path = data_dir.join(crate::autostart::NMH_FIREFOX_MANIFEST_FILENAME);
+        let file_matches = |p: &std::path::Path, expected: &str| -> bool {
+            std::fs::read_to_string(p)
+                .ok()
+                .is_some_and(|cur| cur == expected)
+        };
+        if !file_matches(&manifest_path, &chromium_body)
+            || !file_matches(&firefox_manifest_path, &firefox_body)
+        {
+            return false;
+        }
+        if cfg!(windows) {
+            let abs_manifest = crate::autostart::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path),
+            );
+            let abs_firefox_manifest = crate::autostart::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&firefox_manifest_path).unwrap_or(firefox_manifest_path),
+            );
+            let exp_c = abs_manifest.to_string_lossy().to_string();
+            let exp_f = abs_firefox_manifest.to_string_lossy().to_string();
+            for subkey in [
+                crate::autostart::CHROME_NMH_SUBKEY,
+                crate::autostart::EDGE_NMH_SUBKEY,
+                crate::autostart::CHROMIUM_NMH_SUBKEY,
+            ] {
+                if crate::autostart::query_native_host_registry_at(subkey)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    != Some(exp_c.as_str())
+                {
+                    return false;
+                }
+            }
+            if crate::autostart::query_native_host_registry_at(
+                crate::autostart::FIREFOX_NMH_SUBKEY,
+            )
+            .ok()
+            .flatten()
+            .as_deref()
+                != Some(exp_f.as_str())
+            {
+                return false;
+            }
+        } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            for (browser, target) in crate::autostart::native_host_manifest_paths(
+                crate::autostart::TargetOs::current(),
+                "all",
+                &home,
+                xdg.as_deref(),
+            ) {
+                let expected = if browser == "firefox" {
+                    &firefox_body
+                } else {
+                    &chromium_body
+                };
+                if !file_matches(&target, expected) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn resolve_nmhost_exe_path() -> String {

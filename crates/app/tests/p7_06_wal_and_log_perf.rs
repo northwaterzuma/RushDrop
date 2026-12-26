@@ -175,3 +175,26 @@ fn high_frequency_progress_events_do_not_pollute_text_log_or_run_redactor() {
         "progress events must not spam text log_lines"
     );
 }
+
+#[test]
+fn site_log_store_cached_handles_append_and_release_before_cleanup() {
+    let root = temp_dir("rushdrop-sitelog-cache");
+    let log_dir = root.join("logs");
+    let store = std::sync::Arc::new(mdm_app::site_log::SiteLogStore::new(
+        mdm_app::site_log::SiteLogConfig {
+            root_dir: log_dir.clone(),
+            max_age_days: 14,
+            max_total_bytes: 1024 * 1024,
+        },
+    ));
+    let handle = store.open_attempt("task-1", "att-1", "https://example.com/file.bin", "http_native");
+    for _ in 0..20 {
+        handle.record("http_request", mdm_app::site_log::SiteDialogueDetails::default());
+    }
+    let content_before = std::fs::read_to_string(handle.log_path()).expect("readable while cached");
+    assert_eq!(content_before.lines().count(), 20);
+    handle.finish("completed", None, Some("ok"));
+    let report = store.run_retention_cleanup().expect("cleanup must release handles cleanly");
+    assert!(report.remaining_bytes > 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

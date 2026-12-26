@@ -1,4 +1,4 @@
-use crate::transfer::build_http_client;
+use crate::transfer::pooled_general_http_client;
 use mdm_ipc::{ErrorCode, ErrorDetail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -299,7 +299,6 @@ fn write_atomic_bytes(dest_path: &Path, data: &[u8]) -> Result<(), ErrorDetail> 
             retryable: false,
             retry_after_ms: None,
         })?;
-        let _ = f.sync_all();
     }
     fs::rename(&temp, dest_path).map_err(|e| {
         let _ = fs::remove_file(&temp);
@@ -332,11 +331,11 @@ pub async fn execute_site_grab(req: GrabberRequest) -> Result<GrabberRunSummary,
         req.max_total_bytes.min(MAX_GRABBER_TOTAL_BYTES)
     };
     let timeout = Duration::from_millis(req.timeout_ms.clamp(200, 120_000));
-    let client = build_http_client(
+    let client = pooled_general_http_client(
         &req.network_mode,
         req.proxy_url.as_deref(),
-        timeout,
-        Some(timeout),
+        Some(timeout.as_millis() as u64),
+        false,
     )?;
 
     fs::create_dir_all(&req.output_dir).map_err(|e| ErrorDetail {
@@ -367,175 +366,268 @@ pub async fn execute_site_grab(req: GrabberRequest) -> Result<GrabberRunSummary,
     queued_set.insert(start_norm.to_string());
     queue.push_back((start_norm, 0));
 
+    const MAX_CONCURRENT_GRAB: usize = 8;
+
     let mut url_to_local_rel: HashMap<String, String> = HashMap::new();
     let mut html_pages: Vec<PendingHtmlRewrite> = Vec::new();
+    let mut in_flight = tokio::task::JoinSet::new();
 
-    while let Some((url, depth)) = queue.pop_front() {
-        let key = url.to_string();
-        if !visited.insert(key.clone()) {
-            continue;
-        }
-        if summary.files_saved >= max_pages || summary.total_bytes >= max_total_bytes {
-            summary.truncated_by_limit = true;
-            break;
-        }
+    enum GrabFetchOutcome {
+        Saved {
+            key: String,
+            canonical: Url,
+            depth: u8,
+            status: u16,
+            content_type: String,
+            body_bytes: Vec<u8>,
+            skipped_redirects: usize,
+        },
+        Skipped {
+            skipped_redirects: usize,
+        },
+        Failed {
+            err: String,
+        },
+    }
 
-        // Follow redirects with SSRF + same-site verification.
-        let mut current = url.clone();
-        let mut final_resp = None;
-        for _ in 0..=MAX_REDIRECTS_PER_URL {
-            match client.get(current.as_str()).send().await {
-                Ok(resp) => {
-                    let st = resp.status().as_u16();
-                    if matches!(st, 301 | 302 | 303 | 307 | 308) {
-                        let Some(loc) = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|v| v.to_str().ok())
-                        else {
-                            break;
-                        };
-                        let Ok(mut next) = current.join(loc) else {
-                            break;
-                        };
-                        next.set_fragment(None);
-                        if validate_grabber_url(next.as_str(), req.allow_explicit_lan).is_err()
-                            || (req.same_site_only && next.host_str() != root_url.host_str())
-                        {
-                            summary.skipped_urls += 1;
-                            final_resp = None;
-                            break;
+    let spawn_fetch = |js: &mut tokio::task::JoinSet<GrabFetchOutcome>,
+                       client: reqwest::Client,
+                       root_host: Option<String>,
+                       same_site_only: bool,
+                       allow_lan: bool,
+                       allowed_extensions: Vec<String>,
+                       url: Url,
+                       depth: u8| {
+        js.spawn(async move {
+            let key = url.to_string();
+            let mut current = url;
+            let mut final_resp = None;
+            let mut skipped_redirects = 0usize;
+            for _ in 0..=MAX_REDIRECTS_PER_URL {
+                match client.get(current.as_str()).send().await {
+                    Ok(resp) => {
+                        let st = resp.status().as_u16();
+                        if matches!(st, 301 | 302 | 303 | 307 | 308) {
+                            let Some(loc) = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                            else {
+                                break;
+                            };
+                            let Ok(mut next) = current.join(loc) else {
+                                break;
+                            };
+                            next.set_fragment(None);
+                            if validate_grabber_url(next.as_str(), allow_lan).is_err()
+                                || (same_site_only && next.host_str() != root_host.as_deref())
+                            {
+                                skipped_redirects += 1;
+                                final_resp = None;
+                                break;
+                            }
+                            current = next;
+                            continue;
                         }
-                        current = next;
-                        continue;
+                        final_resp = Some(resp);
+                        break;
                     }
-                    final_resp = Some(resp);
-                    break;
-                }
-                Err(e) => {
-                    summary.errors.push(format!(
-                        "{}: {}",
-                        mdm_ipc::redact_sensitive_url(current.as_str()),
-                        e
-                    ));
-                    break;
+                    Err(e) => {
+                        return GrabFetchOutcome::Failed {
+                            err: format!(
+                                "{}: {}",
+                                mdm_ipc::redact_sensitive_url(current.as_str()),
+                                e
+                            ),
+                        };
+                    }
                 }
             }
-        }
 
-        let Some(resp) = final_resp else {
-            continue;
-        };
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .split(';')
-            .next()
-            .unwrap_or("application/octet-stream")
-            .trim()
-            .to_string();
+            let Some(resp) = final_resp else {
+                return GrabFetchOutcome::Skipped { skipped_redirects };
+            };
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .split(';')
+                .next()
+                .unwrap_or("application/octet-stream")
+                .trim()
+                .to_string();
 
-        if status != 200 {
-            summary.errors.push(format!(
-                "HTTP {} for {}",
+            if status != 200 {
+                return GrabFetchOutcome::Failed {
+                    err: format!(
+                        "HTTP {} for {}",
+                        status,
+                        mdm_ipc::redact_sensitive_url(current.as_str())
+                    ),
+                };
+            }
+            if !extension_allowed(&current, &content_type, &allowed_extensions) {
+                return GrabFetchOutcome::Skipped {
+                    skipped_redirects: skipped_redirects + 1,
+                };
+            }
+            let Ok(body_bytes) = resp.bytes().await else {
+                return GrabFetchOutcome::Failed {
+                    err: format!(
+                        "Failed reading response body for {}",
+                        mdm_ipc::redact_sensitive_url(current.as_str())
+                    ),
+                };
+            };
+            GrabFetchOutcome::Saved {
+                key,
+                canonical: current,
+                depth,
                 status,
-                mdm_ipc::redact_sensitive_url(current.as_str())
-            ));
-            continue;
-        }
-        if !extension_allowed(&current, &content_type, &req.allowed_extensions) {
-            summary.skipped_urls += 1;
-            continue;
-        }
-        if let Some(cl) = resp.content_length() {
-            if summary.total_bytes.saturating_add(cl) > max_total_bytes {
-                summary.truncated_by_limit = true;
-                summary.skipped_urls += 1;
+                content_type,
+                body_bytes: body_bytes.to_vec(),
+                skipped_redirects,
+            }
+        });
+    };
+
+    let root_host = root_url.host_str().map(str::to_string);
+    while !queue.is_empty() || !in_flight.is_empty() {
+        while in_flight.len() < MAX_CONCURRENT_GRAB
+            && summary.files_saved + in_flight.len() < max_pages
+            && summary.total_bytes < max_total_bytes
+        {
+            let Some((url, depth)) = queue.pop_front() else {
+                break;
+            };
+            if !visited.insert(url.to_string()) {
                 continue;
             }
+            spawn_fetch(
+                &mut in_flight,
+                client.clone(),
+                root_host.clone(),
+                req.same_site_only,
+                req.allow_explicit_lan,
+                req.allowed_extensions.clone(),
+                url,
+                depth,
+            );
         }
 
-        let Ok(body_bytes) = resp.bytes().await else {
-            summary.errors.push(format!(
-                "Failed reading response body for {}",
-                mdm_ipc::redact_sensitive_url(current.as_str())
-            ));
-            continue;
-        };
-        let body_len = body_bytes.len() as u64;
-        if summary.total_bytes.saturating_add(body_len) > max_total_bytes {
+        if summary.files_saved >= max_pages || summary.total_bytes >= max_total_bytes {
             summary.truncated_by_limit = true;
-            summary.skipped_urls += 1;
-            continue;
-        }
-
-        let local_rel = url_to_safe_local_rel_path(&current, &content_type);
-        let mut local_abs = req.output_dir.clone();
-        for seg in local_rel.split('/') {
-            local_abs.push(seg);
-        }
-        write_atomic_bytes(&local_abs, &body_bytes)?;
-
-        let is_html = content_type.eq_ignore_ascii_case("text/html")
-            || content_type.eq_ignore_ascii_case("application/xhtml+xml");
-        if is_html {
-            summary.pages_crawled += 1;
-        }
-        summary.files_saved += 1;
-        summary.total_bytes += body_len;
-
-        let canonical_str = current.to_string();
-        url_to_local_rel.insert(key, local_rel.clone());
-        url_to_local_rel.insert(canonical_str.clone(), local_rel.clone());
-
-        summary.assets.push(GrabbedAssetRecord {
-            url_redacted: mdm_ipc::redact_sensitive_url(&canonical_str),
-            local_rel_path: local_rel.clone(),
-            local_abs_path: local_abs.to_string_lossy().to_string(),
-            depth,
-            status_code: status,
-            bytes: body_len,
-            content_type: content_type.clone(),
-        });
-
-        if is_html {
-            let html_text = String::from_utf8_lossy(&body_bytes).to_string();
-            let raw_links = extract_html_links(&html_text);
-            let mut discovered = Vec::new();
-            for raw_href in raw_links {
-                let Ok(mut resolved) = current.join(&raw_href) else {
-                    continue;
-                };
-                resolved.set_fragment(None);
-                let resolved_str = resolved.to_string();
-                if validate_grabber_url(&resolved_str, req.allow_explicit_lan).is_err() {
-                    summary.skipped_urls += 1;
-                    continue;
-                }
-                if req.same_site_only && resolved.host_str() != root_url.host_str() {
-                    summary.skipped_urls += 1;
-                    continue;
-                }
-                discovered.push((raw_href, resolved_str.clone()));
-                if depth < max_depth
-                    && !visited.contains(&resolved_str)
-                    && !queued_set.contains(&resolved_str)
-                    && visited.len() + queue.len() < max_pages * 4
-                {
-                    queued_set.insert(resolved_str);
-                    queue.push_back((resolved, depth + 1));
-                }
+            if in_flight.is_empty() {
+                break;
             }
-            if req.rewrite_offline_links {
-                html_pages.push(PendingHtmlRewrite {
-                    abs_path: local_abs,
-                    rel_path: local_rel,
-                    html_text,
-                    discovered,
+        }
+
+        let Some(joined) = in_flight.join_next().await else {
+            break;
+        };
+        let outcome = match joined {
+            Ok(o) => o,
+            Err(e) => {
+                summary.errors.push(format!("Grabber task failed: {}", e));
+                continue;
+            }
+        };
+        match outcome {
+            GrabFetchOutcome::Skipped { skipped_redirects } => {
+                summary.skipped_urls += skipped_redirects;
+            }
+            GrabFetchOutcome::Failed { err } => {
+                summary.errors.push(err);
+            }
+            GrabFetchOutcome::Saved {
+                key,
+                canonical: current,
+                depth,
+                status,
+                content_type,
+                body_bytes,
+                skipped_redirects,
+            } => {
+                summary.skipped_urls += skipped_redirects;
+                if summary.files_saved >= max_pages {
+                    summary.truncated_by_limit = true;
+                    continue;
+                }
+                let body_len = body_bytes.len() as u64;
+                if summary.total_bytes.saturating_add(body_len) > max_total_bytes {
+                    summary.truncated_by_limit = true;
+                    summary.skipped_urls += 1;
+                    continue;
+                }
+
+                let local_rel = url_to_safe_local_rel_path(&current, &content_type);
+                let mut local_abs = req.output_dir.clone();
+                for seg in local_rel.split('/') {
+                    local_abs.push(seg);
+                }
+                write_atomic_bytes(&local_abs, &body_bytes)?;
+
+                let is_html = content_type.eq_ignore_ascii_case("text/html")
+                    || content_type.eq_ignore_ascii_case("application/xhtml+xml");
+                if is_html {
+                    summary.pages_crawled += 1;
+                }
+                summary.files_saved += 1;
+                summary.total_bytes += body_len;
+
+                let canonical_str = current.to_string();
+                url_to_local_rel.insert(key, local_rel.clone());
+                url_to_local_rel.insert(canonical_str.clone(), local_rel.clone());
+
+                summary.assets.push(GrabbedAssetRecord {
+                    url_redacted: mdm_ipc::redact_sensitive_url(&canonical_str),
+                    local_rel_path: local_rel.clone(),
+                    local_abs_path: local_abs.to_string_lossy().to_string(),
+                    depth,
+                    status_code: status,
+                    bytes: body_len,
+                    content_type: content_type.clone(),
                 });
+
+                if is_html {
+                    let html_text = String::from_utf8_lossy(&body_bytes).to_string();
+                    let raw_links = extract_html_links(&html_text);
+                    let mut discovered = Vec::new();
+                    for raw_href in raw_links {
+                        let Ok(mut resolved) = current.join(&raw_href) else {
+                            continue;
+                        };
+                        resolved.set_fragment(None);
+                        let resolved_str = resolved.to_string();
+                        if validate_grabber_url(&resolved_str, req.allow_explicit_lan).is_err() {
+                            summary.skipped_urls += 1;
+                            continue;
+                        }
+                        if req.same_site_only && resolved.host_str() != root_url.host_str() {
+                            summary.skipped_urls += 1;
+                            continue;
+                        }
+                        discovered.push((raw_href, resolved_str.clone()));
+                        if depth < max_depth
+                            && !visited.contains(&resolved_str)
+                            && !queued_set.contains(&resolved_str)
+                            && visited.len() + queue.len() < max_pages * 4
+                        {
+                            queued_set.insert(resolved_str);
+                            queue.push_back((resolved, depth + 1));
+                        }
+                    }
+                    if req.rewrite_offline_links {
+                        html_pages.push(PendingHtmlRewrite {
+                            abs_path: local_abs,
+                            rel_path: local_rel,
+                            html_text,
+                            discovered,
+                        });
+                    }
+                }
             }
         }
     }

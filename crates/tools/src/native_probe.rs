@@ -505,38 +505,11 @@ pub fn parse_bilibili_playurl_formats(
     })
 }
 
-fn normalize_proxy_for_remote_dns(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://")
-        && scheme.eq_ignore_ascii_case("socks5")
-    {
-        return format!("socks5h://{}", rest);
-    }
-    trimmed.to_string()
-}
-
 fn build_native_probe_client(
     normalized_net_mode: &str,
     proxy_url: Option<&str>,
 ) -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(6))
-        .timeout(std::time::Duration::from_secs(10))
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-    match normalized_net_mode {
-        "direct" => {
-            builder = builder.no_proxy();
-        }
-        "manual" => {
-            let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty())?;
-            let eff = normalize_proxy_for_remote_dns(raw);
-            let proxy = reqwest::Proxy::all(&eff).ok()?;
-            builder = builder.proxy(proxy);
-        }
-        _ => {}
-    }
-    builder.build().ok()
+    mdm_engine::pooled_general_http_client(normalized_net_mode, proxy_url, Some(10_000), true).ok()
 }
 
 /// Zero-process async format probe fast-path for HLS Master `.m3u8` and Bilibili `BV...` URLs.
@@ -550,7 +523,10 @@ pub async fn probe_media_formats_native_async(
 ) -> Option<NativeProbeOutput> {
     if is_hls_manifest_url(page_url) {
         let client = build_native_probe_client(normalized_net_mode, proxy_url)?;
-        let mut req = client.get(page_url);
+        let mut req = client.get(page_url).header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        );
         if let Some(r) = referer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Referer", r);
         }
@@ -578,6 +554,10 @@ pub async fn probe_media_formats_native_async(
         );
         let mut vreq = client
             .get(&view_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
             .header("Referer", "https://www.bilibili.com/");
         if let Some(ref c) = cookie_hdr {
             vreq = vreq.header("Cookie", c);
@@ -606,6 +586,10 @@ pub async fn probe_media_formats_native_async(
         );
         let mut preq = client
             .get(&play_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
             .header("Referer", "https://www.bilibili.com/");
         if let Some(ref c) = cookie_hdr {
             preq = preq.header("Cookie", c);

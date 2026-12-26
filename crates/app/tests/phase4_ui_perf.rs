@@ -221,3 +221,83 @@ fn options_changes_persist_and_reload_cleanly() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn task_table_cache_updates_on_sort_and_search_changes() {
+    let mut app = RustCatchDesktopApp::default();
+    for (id, name) in [("task-1", "Zulu.bin"), ("task-2", "alpha.bin"), ("task-3", "Beta.bin")] {
+        let mut rec = TaskRecord::new_queued(
+            id.to_string(),
+            "cache-test".to_string(),
+            format!("idem-{}", id),
+            format!("dig-{}", id),
+            &SourceSpec::DirectHttp {
+                url: format!("https://example.com/{}", name),
+                page_url: None,
+                method: "GET".to_string(),
+                replayability: Replayability::KnownReplayable,
+                replayability_evidence_ref: None,
+            },
+            OutputPolicy {
+                directory_ref: Some("Downloads".to_string()),
+                file_name_hint: name.to_string(),
+                directory_policy: DirectoryPolicy::UserSelected,
+                collision: CollisionPolicy::Rename,
+                queue_id: Some("main".to_string()),
+            },
+            None,
+            "default".to_string(),
+            None,
+            TaskState::Queued,
+        );
+        rec.queue_id = "main".to_string();
+        app.coordinator.tasks.insert(id.to_string(), rec);
+    }
+    let sorted = build_sorted_visible_ids(
+        &app.coordinator.tasks,
+        "所有下载 (All Downloads)",
+        "",
+        TaskSortColumn::Name,
+        SortDirection::Asc,
+    );
+    assert_eq!(sorted, vec!["task-2", "task-3", "task-1"]);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(build_font_definitions(false));
+    apply_idm_light_theme(&ctx);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1024.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    app.table_state.sort_column = TaskSortColumn::Name;
+    app.table_state.sort_direction = SortDirection::Asc;
+    // Two consecutive frames exercise cache miss then cache hit.
+    for _ in 0..2 {
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_task_table(
+                    ui,
+                    &app.coordinator.tasks,
+                    &app.selected_category,
+                    &mut app.selected_task_ids,
+                    &mut app.table_state,
+                );
+            });
+        });
+    }
+    app.table_state.search_query = "zulu".to_string();
+    let _ = ctx.run(raw_input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = show_task_table(
+                ui,
+                &app.coordinator.tasks,
+                &app.selected_category,
+                &mut app.selected_task_ids,
+                &mut app.table_state,
+            );
+        });
+    });
+}

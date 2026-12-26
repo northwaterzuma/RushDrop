@@ -4,7 +4,6 @@ use mdm_app::RustCatchDesktopApp;
 use mdm_app::clipboard::{
     ClipboardWatcher, extract_downloadable_clipboard_url, spawn_clipboard_listener,
 };
-use mdm_app::theme::format_speed;
 use mdm_app::tray::{
     TrayEvent, find_current_thread_window_by_title, find_process_window_by_title,
     native_hide_window, native_post_close_window, native_show_and_focus_window,
@@ -164,21 +163,7 @@ fn spawn_background_reactor(
                             }
                         },
                     );
-                    let tip = if active_count > 0 {
-                        format!(
-                            "RushDrop - 活跃: {} | 速度: {}",
-                            active_count,
-                            format_speed(total_speed)
-                        )
-                    } else {
-                        format!("RushDrop - 就绪 ({} 个任务)", app.coordinator.tasks.len())
-                    };
-                    if tip != app.last_tray_tip {
-                        app.last_tray_tip = tip.clone();
-                        if let Some(ref tray) = app.tray_handle {
-                            tray.update_tooltip(&tip);
-                        }
-                    }
+                    app.maybe_update_tray_tooltip(active_count, total_speed);
 
                     app.sync_fast_ipc_snapshot();
                     countdown_active = app.shutdown_countdown.active;

@@ -1,14 +1,14 @@
 use crate::auth::should_forward_credentials_on_redirect;
 use crate::http_validator::parse_content_range;
-use crate::transfer::build_http_client;
-use flate2::read::DeflateDecoder;
+use crate::transfer::pooled_general_http_client;
+use flate2::write::DeflateDecoder;
 use mdm_ipc::{ErrorCode, ErrorDetail, sanitize_file_name};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const MAX_CENTRAL_DIR_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
@@ -723,11 +723,11 @@ pub async fn fetch_remote_zip_preview(
     timeout_ms: u64,
 ) -> Result<ZipPreviewResult, ErrorDetail> {
     let clamped_ms = timeout_ms.clamp(100, 120_000);
-    let client = build_http_client(
+    let client = pooled_general_http_client(
         network_mode,
         proxy_url,
-        Duration::from_millis(clamped_ms),
-        Some(Duration::from_millis(clamped_ms)),
+        Some(clamped_ms),
+        false,
     )?;
     let (_, result) = fetch_zip_preview_with_client(&client, url).await?;
     Ok(result)
@@ -759,7 +759,40 @@ fn non_clobbering_extract_path(output_dir: &Path, clean_basename: &str) -> PathB
     ))
 }
 
-/// Downloads and decompresses a single file entry from a remote ZIP/ZIP64 archive via exact HTTP Ranges.
+struct HashingLimitWriter<W: Write> {
+    inner: W,
+    limit: u64,
+    written: u64,
+    crc: crc32fast::Hasher,
+    sha: Sha256,
+}
+
+impl<W: Write> Write for HashingLimitWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len() as u64)
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Decompressed entry exceeded declared Central Directory size",
+                )
+            })?;
+        self.inner.write_all(buf)?;
+        self.crc.update(buf);
+        self.sha.update(buf);
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Downloads and decompresses a single file entry from a remote ZIP/ZIP64 archive via exact HTTP Ranges
+/// using bounded streaming disk I/O (never buffers the full entry in RAM).
 pub async fn extract_remote_zip_entry(
     url: &str,
     entry_name: &str,
@@ -769,11 +802,11 @@ pub async fn extract_remote_zip_entry(
     timeout_ms: u64,
 ) -> Result<ZipExtractResult, ErrorDetail> {
     let clamped_ms = timeout_ms.clamp(100, 120_000);
-    let client = build_http_client(
+    let client = pooled_general_http_client(
         network_mode,
         proxy_url,
-        Duration::from_millis(clamped_ms),
-        Some(Duration::from_millis(clamped_ms)),
+        Some(clamped_ms),
+        false,
     )?;
 
     let (eff_url, preview) = fetch_zip_preview_with_client(&client, url).await?;
@@ -844,14 +877,16 @@ pub async fn extract_remote_zip_entry(
         });
     }
 
-    let initial_end = (entry.local_header_offset + 30 + 512 + entry.compressed_size)
-        .saturating_sub(1)
-        .min(preview.total_archive_bytes - 1);
-    let mut chunk =
-        fetch_range_exact(&client, &eff_url, entry.local_header_offset, initial_end).await?;
-    let mut total_comp_fetched = chunk.len() as u64;
+    let lfh = fetch_range_exact(
+        &client,
+        &eff_url,
+        entry.local_header_offset,
+        entry.local_header_offset + 29,
+    )
+    .await?;
+    let mut total_comp_fetched = lfh.len() as u64;
 
-    if chunk.len() < 30 || chunk[0..4] != SIG_LOCAL_HEADER {
+    if lfh.len() < 30 || lfh[0..4] != SIG_LOCAL_HEADER {
         return Err(ErrorDetail {
             code: ErrorCode::InvalidRequest,
             message: "Invalid ZIP local file header signature".to_string(),
@@ -859,82 +894,18 @@ pub async fn extract_remote_zip_entry(
             retry_after_ms: None,
         });
     }
-    let lfh_name_len = u16::from_le_bytes([chunk[26], chunk[27]]) as usize;
-    let lfh_extra_len = u16::from_le_bytes([chunk[28], chunk[29]]) as usize;
-    let payload_rel_start = 30usize + lfh_name_len + lfh_extra_len;
-    let payload_rel_end = payload_rel_start + entry.compressed_size as usize;
-
-    let abs_payload_end = entry.local_header_offset + payload_rel_end as u64;
-    if abs_payload_end > preview.total_archive_bytes {
-        return Err(ErrorDetail {
+    let lfh_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
+    let lfh_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
+    let payload_abs_start = entry.local_header_offset + 30 + lfh_name_len + lfh_extra_len;
+    let abs_payload_end = payload_abs_start
+        .checked_add(entry.compressed_size)
+        .filter(|&end| end <= preview.total_archive_bytes)
+        .ok_or_else(|| ErrorDetail {
             code: ErrorCode::InvalidRequest,
             message: "ZIP compressed entry payload exceeds archive size".to_string(),
             retryable: false,
             retry_after_ms: None,
-        });
-    }
-
-    if payload_rel_end > chunk.len() {
-        let missing_start = entry.local_header_offset + chunk.len() as u64;
-        let missing_end = abs_payload_end - 1;
-        let rest = fetch_range_exact(&client, &eff_url, missing_start, missing_end).await?;
-        total_comp_fetched += rest.len() as u64;
-        chunk.extend_from_slice(&rest);
-    }
-
-    let compressed = &chunk[payload_rel_start..payload_rel_end];
-    let uncompressed = match entry.compression_method {
-        0 => {
-            if compressed.len() as u64 != entry.uncompressed_size {
-                return Err(ErrorDetail {
-                    code: ErrorCode::InternalError,
-                    message: "Stored ZIP entry size mismatch".to_string(),
-                    retryable: false,
-                    retry_after_ms: None,
-                });
-            }
-            compressed.to_vec()
-        }
-        8 => {
-            let mut decoder =
-                DeflateDecoder::new(compressed).take(entry.uncompressed_size + 1);
-            let mut out = Vec::with_capacity((entry.uncompressed_size as usize).min(1024 * 1024));
-            decoder.read_to_end(&mut out).map_err(|e| ErrorDetail {
-                code: ErrorCode::InternalError,
-                message: format!("Deflate decompression failed for '{}': {}", entry.name, e),
-                retryable: false,
-                retry_after_ms: None,
-            })?;
-            if out.len() as u64 != entry.uncompressed_size {
-                return Err(ErrorDetail {
-                    code: ErrorCode::PermissionDenied,
-                    message: format!(
-                        "Decompressed size {} differs from Central Directory size {} for '{}'",
-                        out.len(),
-                        entry.uncompressed_size,
-                        entry.name
-                    ),
-                    retryable: false,
-                    retry_after_ms: None,
-                });
-            }
-            out
-        }
-        _ => unreachable!(),
-    };
-
-    let actual_crc = crc32fast::hash(&uncompressed);
-    if actual_crc != entry.crc32 {
-        return Err(ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!(
-                "CRC-32 mismatch for '{}': expected {:08x}, got {:08x}",
-                entry.name, entry.crc32, actual_crc
-            ),
-            retryable: false,
-            retry_after_ms: None,
-        });
-    }
+        })?;
 
     fs::create_dir_all(output_dir).map_err(|e| ErrorDetail {
         code: ErrorCode::InternalError,
@@ -948,21 +919,188 @@ pub async fn extract_remote_zip_entry(
         .unwrap_or_default()
         .as_nanos();
     let temp_path = output_dir.join(format!(".zipextract-{}-{}.part", std::process::id(), stamp));
-    {
-        let mut f = File::create(&temp_path).map_err(|e| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("Failed creating extract temp file: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        f.write_all(&uncompressed).map_err(|e| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("Failed writing extracted file: {}", e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        let _ = f.sync_all();
+    let temp_file = File::create(&temp_path).map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed creating extract temp file: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+    let mut sink = HashingLimitWriter {
+        inner: BufWriter::with_capacity(256 * 1024, temp_file),
+        limit: entry.uncompressed_size,
+        written: 0,
+        crc: crc32fast::Hasher::new(),
+        sha: Sha256::new(),
+    };
+
+    if entry.compressed_size > 0 {
+        let mut resp = client
+            .get(&eff_url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{}", payload_abs_start, abs_payload_end - 1),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                ErrorDetail {
+                    code: ErrorCode::NetworkError,
+                    message: format!("Range GET failed: {}", e),
+                    retryable: true,
+                    retry_after_ms: None,
+                }
+            })?;
+        let status = resp.status().as_u16();
+        if status == 200 {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ErrorDetail {
+                code: ErrorCode::FormatUnavailable,
+                message: "Remote server does not support HTTP Range requests (returned 200 OK); refusing full archive download".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if status != 206 {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ErrorDetail {
+                code: ErrorCode::NetworkError,
+                message: format!("Expected HTTP 206 Partial Content for ZIP Range, got {}", status),
+                retryable: matches!(status, 429 | 500 | 502 | 503 | 504),
+                retry_after_ms: None,
+            });
+        }
+
+        let mut comp_received = 0u64;
+        if entry.compression_method == 0 {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                ErrorDetail {
+                    code: ErrorCode::NetworkError,
+                    message: format!("Failed reading ZIP Range stream: {}", e),
+                    retryable: true,
+                    retry_after_ms: None,
+                }
+            })? {
+                let rem = entry.compressed_size.saturating_sub(comp_received) as usize;
+                let take = chunk.len().min(rem);
+                if take > 0 {
+                    sink.write_all(&chunk[..take]).map_err(|e| {
+                        let _ = fs::remove_file(&temp_path);
+                        ErrorDetail {
+                            code: ErrorCode::InternalError,
+                            message: format!("Stored ZIP entry write error: {}", e),
+                            retryable: false,
+                            retry_after_ms: None,
+                        }
+                    })?;
+                    comp_received += take as u64;
+                }
+                if comp_received >= entry.compressed_size {
+                    break;
+                }
+            }
+        } else {
+            let mut decoder = DeflateDecoder::new(sink);
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                ErrorDetail {
+                    code: ErrorCode::NetworkError,
+                    message: format!("Failed reading ZIP Range stream: {}", e),
+                    retryable: true,
+                    retry_after_ms: None,
+                }
+            })? {
+                let rem = entry.compressed_size.saturating_sub(comp_received) as usize;
+                let take = chunk.len().min(rem);
+                if take > 0 {
+                    decoder.write_all(&chunk[..take]).map_err(|e| {
+                        let _ = fs::remove_file(&temp_path);
+                        let code = if e.kind() == std::io::ErrorKind::InvalidData {
+                            ErrorCode::PermissionDenied
+                        } else {
+                            ErrorCode::InternalError
+                        };
+                        ErrorDetail {
+                            code,
+                            message: format!(
+                                "Deflate decompression failed for '{}': {}",
+                                entry.name, e
+                            ),
+                            retryable: false,
+                            retry_after_ms: None,
+                        }
+                    })?;
+                    comp_received += take as u64;
+                }
+                if comp_received >= entry.compressed_size {
+                    break;
+                }
+            }
+            sink = decoder.finish().map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("Deflate finalize failed for '{}': {}", entry.name, e),
+                    retryable: false,
+                    retry_after_ms: None,
+                }
+            })?;
+        }
+        total_comp_fetched += comp_received;
+        if comp_received < entry.compressed_size {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ErrorDetail {
+                code: ErrorCode::NetworkError,
+                message: format!(
+                    "Short HTTP Range response: expected {} bytes, received {}",
+                    entry.compressed_size, comp_received
+                ),
+                retryable: true,
+                retry_after_ms: None,
+            });
+        }
     }
+
+    sink.flush().map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed flushing extracted file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        }
+    })?;
+    let written = sink.written;
+    let actual_crc = sink.crc.finalize();
+    let sha256 = hex::encode(sink.sha.finalize());
+    drop(sink);
+
+    if written != entry.uncompressed_size {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ErrorDetail {
+            code: ErrorCode::PermissionDenied,
+            message: format!(
+                "Decompressed size {} differs from Central Directory size {} for '{}'",
+                written, entry.uncompressed_size, entry.name
+            ),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+    if actual_crc != entry.crc32 {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!(
+                "CRC-32 mismatch for '{}': expected {:08x}, got {:08x}",
+                entry.name, entry.crc32, actual_crc
+            ),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+
     fs::rename(&temp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&temp_path);
         ErrorDetail {
@@ -973,13 +1111,12 @@ pub async fn extract_remote_zip_entry(
         }
     })?;
 
-    let sha256 = hex::encode(Sha256::digest(&uncompressed));
     Ok(ZipExtractResult {
         url_redacted: preview.url_redacted,
         entry_name: entry.name,
         output_path: final_path.to_string_lossy().to_string(),
         compressed_bytes_fetched: total_comp_fetched,
-        uncompressed_bytes: uncompressed.len() as u64,
+        uncompressed_bytes: written,
         crc32_hex: format!("{:08x}", actual_crc),
         sha256,
     })

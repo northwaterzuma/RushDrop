@@ -1,6 +1,6 @@
 use crate::auth::should_forward_credentials_on_redirect;
 use crate::http_validator::SourceValidator;
-use crate::transfer::build_http_client;
+use crate::transfer::pooled_general_http_client;
 use mdm_ipc::{ErrorCode, ErrorDetail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,11 +227,11 @@ pub async fn execute_periodic_sync(
     let url_redacted = mdm_ipc::redact_sensitive_url(parsed.as_str());
     let target_str = req.target_path.to_string_lossy().to_string();
     let timeout = Duration::from_millis(req.timeout_ms.clamp(200, 120_000));
-    let client = build_http_client(
+    let client = pooled_general_http_client(
         &req.network_mode,
         req.proxy_url.as_deref(),
-        timeout,
-        Some(timeout),
+        Some(timeout.as_millis() as u64),
+        false,
     )?;
 
     let (eff_url, head_resp) = resolve_head(&client, parsed.as_str()).await?;

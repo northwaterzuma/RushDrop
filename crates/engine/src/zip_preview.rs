@@ -1071,10 +1071,16 @@ pub async fn extract_remote_zip_entry(
             retry_after_ms: None,
         }
     })?;
-    let written = sink.written;
-    let actual_crc = sink.crc.finalize();
-    let sha256 = hex::encode(sink.sha.finalize());
-    drop(sink);
+    let HashingLimitWriter {
+        inner,
+        written,
+        crc,
+        sha,
+        ..
+    } = sink;
+    drop(inner);
+    let actual_crc = crc.finalize();
+    let sha256 = hex::encode(sha.finalize());
 
     if written != entry.uncompressed_size {
         let _ = fs::remove_file(&temp_path);

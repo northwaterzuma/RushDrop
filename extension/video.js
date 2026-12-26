@@ -815,8 +815,25 @@
           ? targetEl
           : (targetEl.querySelector && targetEl.querySelector("video")) || null;
       if (videoEl) {
-        const sourceEl = videoEl.querySelector && videoEl.querySelector("source[src]");
-        srcUrl = videoEl.currentSrc || videoEl.src || (sourceEl && sourceEl.src) || null;
+        const rawSources = [videoEl.currentSrc, videoEl.src];
+        if (videoEl.querySelectorAll) {
+          for (const s of videoEl.querySelectorAll("source[src]")) {
+            if (s && s.src) rawSources.push(s.src);
+          }
+        }
+        const directSource = rawSources.find((u) => {
+          if (!isDirectHttpVideoUrl(u)) return false;
+          try {
+            const p = new URL(u);
+            const h = (p.hostname || "").toLowerCase();
+            if (h === "googlevideo.com" || h.endsWith(".googlevideo.com")) return false;
+            if (/\/media-(?:video|audio)-[a-z0-9_-]+(?:$|[/?])/i.test(p.pathname || "")) return false;
+            return true;
+          } catch (_) {
+            return false;
+          }
+        });
+        srcUrl = directSource || videoEl.currentSrc || videoEl.src || null;
         clickedVideoIsPlaying = Boolean(
           !videoEl.paused && !videoEl.ended && Number(videoEl.currentTime || 0) > 0
         );

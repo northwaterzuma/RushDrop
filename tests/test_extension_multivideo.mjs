@@ -345,6 +345,40 @@ assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8"
     extractVideoMetadata(v2).videoPageUrl,
     "https://www.douyin.com/video/7721541441248169102"
   );
+
+  // 5. <video src="blob:..."> with embedded direct HTTP <source> extracts the direct stream, skipping DASH split tracks.
+  const srcBody = makeElement("body");
+  const srcVideo = makeElement("video", { src: "blob:https://www.douyin.com/opaque-blob" });
+  srcVideo.appendChild(
+    makeElement("source", { src: "https://v26-web.douyinvod.com/abc/media-video-avc1" })
+  );
+  srcVideo.appendChild(
+    makeElement("source", { src: "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok" })
+  );
+  srcBody.appendChild(srcVideo);
+  const srcHook = loadVideoScript(srcBody, "https://www.douyin.com/user/self?modal_id=7721541441248169103");
+  assert.equal(
+    srcHook.extractVideoMetadata(srcVideo).srcUrl,
+    "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok"
+  );
+
+  // 6. Douyin modal page prefers clicked video's direct HTTP stream over 403-prone detail API, falls back to canonical page_url when blob.
+  const resolvedDirectDy = resolveDownloadTargetForMessage(
+    {
+      srcUrl: "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok",
+      multiVideoPage: true,
+      clickedVideoIsPlaying: true,
+      anotherVideoIsPlaying: false
+    },
+    tabId,
+    modalUrl,
+    "Douyin"
+  );
+  assert.equal(resolvedDirectDy.ok, true);
+  assert.equal(resolvedDirectDy.kind, "direct_http");
+  assert.equal(resolvedDirectDy.targetUrl, "https://v3-web.douyinvod.com/xyz/play.mp4?token=ok");
+  assert.equal(resolvedDirectDy.hint, "douyin_7721541441248169103.mp4");
+  assert.equal(resolvedDirectDy.referer, "https://www.douyin.com/");
 }
 
-console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=8");
+console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=10");

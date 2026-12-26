@@ -237,3 +237,14 @@ fn test_parse_ffmpeg_progress_line() {
     assert!(parse_ffmpeg_progress_line("[mov,mp4,m4a] Found duplicated MOOV Atom").is_none());
     assert!(parse_ffmpeg_progress_line("filesize=1024KiB time=00:00:01.00").is_none());
 }
+
+#[test]
+fn test_douyin_fresh_cookies_403_classifies_as_auth_required() {
+    let stderr = "WARNING: [Douyin] 7721541441248169103: Failed to download web detail JSON: HTTP Error 403: Forbidden\n\
+ERROR: [Douyin] 7721541441248169103: Fresh cookies (not necessarily logged in) are needed";
+    let (cat, detail) = classify_ytdlp_stderr(stderr);
+    assert_eq!(cat, YtDlpErrorCategory::AuthRequired);
+    assert_eq!(detail.code, mdm_ipc::ErrorCode::AuthRequired);
+    assert!(!detail.retryable);
+    assert!(detail.message.contains("Cookies"), "unexpected message: {}", detail.message);
+}

@@ -904,12 +904,51 @@ export function pickBestSniffedMedia(tabId, opts = null) {
   return best;
 }
 
+function isDouyinUrl(rawUrl) {
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+    return false;
+  }
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return (h === "douyin.com" || h.endsWith(".douyin.com")) && h !== "live.douyin.com";
+  } catch (_) {
+    return false;
+  }
+}
+
+function extractDouyinIdFromUrl(rawUrl) {
+  if (!isDouyinUrl(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const pathMatch = parsed.pathname.match(/^\/(?:video|note)\/(\d{10,})/);
+    if (pathMatch) return pathMatch[1];
+    const modalId = (parsed.searchParams.get("modal_id") || "").trim();
+    if (/^\d{10,}$/.test(modalId)) return modalId;
+  } catch (_) {}
+  return null;
+}
+
 export function resolveDownloadTargetForMessage(msg, tabId, tabUrl, tabTitle = "") {
-  const pageUrl = canonicalizeVideoPageUrl(tabUrl || msg.pageUrl || "");
+  const rawPageUrl = tabUrl || msg.pageUrl || "";
+  const pageUrl = canonicalizeVideoPageUrl(rawPageUrl);
   const pageTitle = msg.title || tabTitle || "";
   const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
   const cardVideoUrl =
     rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
+  // Douyin detail API enforces dynamic a_bogus signing (403 even with cookies); prefer the live direct stream
+  // already attached to the clicked <video>/<source> element to bypass 403 and prevent cross-video mismatches.
+  if (isDouyinUrl(rawPageUrl) && isDirectNonBlobHttpUrl(msg.srcUrl)) {
+    const dyId = extractDouyinIdFromUrl(cardVideoUrl || rawPageUrl);
+    return {
+      ok: true,
+      targetUrl: msg.srcUrl,
+      kind: "direct_http",
+      hint: dyId
+        ? `douyin_${dyId}.mp4`
+        : filenameFromTitle(pageTitle, "mp4") || filenameFromUrl(msg.srcUrl, "mp4"),
+      referer: "https://www.douyin.com/"
+    };
+  }
   if (isCanonicalVideoSitePage(pageUrl)) {
     return { ok: true, targetUrl: pageUrl, kind: "page_url", hint: "", referer: null };
   }
@@ -1185,6 +1224,46 @@ function isRelevantGoogleCookieDomain(rawDomain) {
   return d === "google.com" || d === "accounts.google.com";
 }
 
+const AUTO_COOKIE_SYNC_TTL_MS = 5 * 60 * 1000;
+const AUTO_COOKIE_SYNC_DOMAINS = new Set([
+  "douyin.com",
+  "youtube.com",
+  "youtu.be",
+  "bilibili.com",
+  "weibo.com",
+  "facebook.com",
+  "fb.watch",
+  "instagram.com",
+  "tiktok.com",
+  "x.com",
+  "twitter.com"
+]);
+const lastAutoCookieSyncByDomain = new Map(); // rootDomain -> timestamp ms
+
+async function maybeAutoSyncSiteCookies(pageUrl) {
+  if (!pageUrl || (!pageUrl.startsWith("http://") && !pageUrl.startsWith("https://"))) {
+    return;
+  }
+  let rootDomain = "";
+  try {
+    const host = new URL(pageUrl).hostname.toLowerCase().replace(/^www\./, "");
+    const parts = host.split(".").filter(Boolean);
+    rootDomain = parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  } catch (_) {
+    return;
+  }
+  if (!AUTO_COOKIE_SYNC_DOMAINS.has(rootDomain)) return;
+  const now = Date.now();
+  const prev = lastAutoCookieSyncByDomain.get(rootDomain) || 0;
+  if (now - prev < AUTO_COOKIE_SYNC_TTL_MS) return;
+  lastAutoCookieSyncByDomain.set(rootDomain, now);
+  try {
+    await syncSiteCookiesToCore(pageUrl);
+  } catch (_) {
+    // Best-effort silent sync must never block user downloads.
+  }
+}
+
 async function syncSiteCookiesToCore(pageUrl) {
   try {
     if (typeof chrome === "undefined" || !chrome.cookies || !chrome.cookies.getAll) {
@@ -1336,7 +1415,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "rushdrop.probe_formats") {
-        const pageUrl = canonicalizeVideoPageUrl((sender.tab && sender.tab.url) || msg.pageUrl);
+        const rawProbePageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const pageUrl = canonicalizeVideoPageUrl(rawProbePageUrl);
+        await maybeAutoSyncSiteCookies(rawProbePageUrl);
         const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
         const cardVideoUrl = rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
         let probeUrl = null;
@@ -1380,7 +1461,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "rushdrop.download_video") {
-        const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const rawPageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const pageUrl = rawPageUrl;
+        await maybeAutoSyncSiteCookies(rawPageUrl);
         const pageTitle = msg.title || (sender.tab && sender.tab.title) || "";
         const resolved = resolveDownloadTargetForMessage(
           msg,
@@ -1455,6 +1538,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "send_page_url") {
+        await maybeAutoSyncSiteCookies(msg.pageUrl);
         const canonicalPageUrl = canonicalizeVideoPageUrl(msg.pageUrl);
         const res = await sendDirectTaskToCore(canonicalPageUrl, "", canonicalPageUrl, "page_url", true);
         sendResponse(res);

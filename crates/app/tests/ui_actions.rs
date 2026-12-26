@@ -291,3 +291,44 @@ fn all_modal_dialogs_render_above_modal_backdrop() {
     }
     assert!(found >= 10, "expected at least 10 modal dialogs, found {}", found);
 }
+
+#[test]
+fn download_info_dialog_stays_within_compact_viewport_with_long_probe_error() {
+    use eframe::egui;
+
+    let mut app = RustCatchDesktopApp::default();
+    let long_url = format!(
+        "https://www.youtube.com/watch?v=SampleVid99&{}",
+        "param=value1234567890&".repeat(12)
+    );
+    assert!(app.prepare_add_url(&long_url));
+    assert_eq!(app.open_dialog, Some(UiDialog::DownloadInfo));
+    app.pending_format_probe_error = Some((0..12).map(|i| format!("stderr line {}: failed to probe format details", i)).collect::<Vec<_>>().join("\n"));
+
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 540.0));
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(screen);
+
+    let mut win_rect = None;
+    for _ in 0..3 {
+        let out = ctx.run(raw.clone(), |ctx| {
+            app.show_dialogs(ctx);
+        });
+        let _ = out;
+        let id = egui::Id::new("下载信息 (Download Info)");
+        win_rect = ctx.memory(|m| m.area_rect(id));
+    }
+    let rect = win_rect.expect("DownloadInfo window rect must be recorded");
+    assert!(
+        rect.top() <= 40.0,
+        "DownloadInfo dialog should anchor near the top (got top={})",
+        rect.top()
+    );
+    assert!(
+        rect.bottom() <= screen.bottom(),
+        "DownloadInfo dialog bottom ({}) must fit inside viewport bottom ({}) so OK/Cancel remain visible",
+        rect.bottom(),
+        screen.bottom()
+    );
+}

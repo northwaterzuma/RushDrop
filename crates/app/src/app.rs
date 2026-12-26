@@ -479,7 +479,7 @@ impl eframe::App for RustCatchDesktopApp {
 }
 
 impl RustCatchDesktopApp {
-    fn show_dialogs(&mut self, ctx: &egui::Context) {
+    pub fn show_dialogs(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.open_dialog.take() else {
             return;
         };
@@ -619,164 +619,190 @@ impl RustCatchDesktopApp {
                     "文档 (Documents)",
                     "程序 (Programs)",
                 ];
+                let screen = ctx.screen_rect();
+                let max_dialog_h = (screen.height() - 36.0).max(260.0);
+                let max_dialog_w = (screen.width() - 32.0).clamp(420.0, 580.0);
+                let mut url_readonly = pending_url.clone();
                 egui::Window::new("下载信息 (Download Info)")
                     .open(&mut keep_open)
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
                     .resizable(false)
                     .default_width(560.0)
+                    .max_width(max_dialog_w)
+                    .max_height(max_dialog_h)
                     .show(ctx, |ui| {
-                        if let Some(task_id) = self.pending_task_id.as_ref()
-                            && let Some(task) = self.coordinator.tasks.get(task_id)
-                        {
-                            paint_task_progress_canvas(
-                                ui,
-                                task,
-                                self.table_state.speed_history.get(task_id),
-                            );
-                            ui.add_space(6.0);
-                        }
-                        ui.label("地址");
-                        ui.label(&pending_url);
-                        if let Some(src) = self.pending_prompt_source.as_deref() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(20, 100, 190),
-                                format!(
-                                    "已从{}自动捕获，按 Enter 或点击“确定”立即开始下载",
-                                    src
-                                ),
-                            );
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        ui.separator();
-                        ui.label("当前状态");
-                        for line in &detail_lines {
-                            ui.label(line);
-                        }
-                        ui.separator();
-                        let mut next_quality_sel: Option<(String, String)> = None;
-                        let mut trigger_probe = false;
-                        if self.pending_task_id.is_none()
-                            && crate::runner::select_download_engine(
-                                &pending_url,
-                                None,
-                                crate::runner::DownloadEngineMode::Auto,
-                            ) == "ytdlp"
-                        {
-                            let cur_mode = self.pending_quality_mode.clone();
-                            let cur_label = self.pending_quality_label.clone();
-                            let probed = self.pending_probed_formats.clone();
-                            ui.horizontal(|ui| {
-                                ui.label("画质 / 分辨率");
-                                egui::ComboBox::from_id_salt("download_info_quality_combo")
-                                    .selected_text(&cur_label)
-                                    .width(260.0)
-                                    .show_ui(ui, |ui| {
-                                        let best_lbl = "最高画质 (自动最佳)".to_string();
-                                        if ui
-                                            .selectable_label(cur_mode == "best", &best_lbl)
-                                            .clicked()
-                                        {
-                                            next_quality_sel =
-                                                Some(("best".to_string(), best_lbl));
-                                        }
-                                        if !probed.is_empty() {
-                                            ui.separator();
-                                            for opt in &probed {
-                                                let mode = format!("fmt:{}", opt.format_id);
+                        egui::ScrollArea::vertical()
+                            .id_salt("download_info_body_scroll")
+                            .max_height((max_dialog_h - 115.0).max(140.0))
+                            .show(ui, |ui| {
+                                if let Some(task_id) = self.pending_task_id.as_ref()
+                                    && let Some(task) = self.coordinator.tasks.get(task_id)
+                                {
+                                    paint_task_progress_canvas(
+                                        ui,
+                                        task,
+                                        self.table_state.speed_history.get(task_id),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("地址");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut url_readonly)
+                                            .desired_width(f32::INFINITY)
+                                            .interactive(false),
+                                    );
+                                });
+                                if let Some(src) = self.pending_prompt_source.as_deref() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(20, 100, 190),
+                                        format!(
+                                            "已从{}自动捕获，按 Enter 或点击“确定”立即开始下载",
+                                            src
+                                        ),
+                                    );
+                                }
+                                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    submit = true;
+                                }
+                                ui.separator();
+                                ui.label("当前状态");
+                                for line in &detail_lines {
+                                    ui.label(line);
+                                }
+                                ui.separator();
+                                let mut next_quality_sel: Option<(String, String)> = None;
+                                let mut trigger_probe = false;
+                                if self.pending_task_id.is_none()
+                                    && crate::runner::select_download_engine(
+                                        &pending_url,
+                                        None,
+                                        crate::runner::DownloadEngineMode::Auto,
+                                    ) == "ytdlp"
+                                {
+                                    let cur_mode = self.pending_quality_mode.clone();
+                                    let cur_label = self.pending_quality_label.clone();
+                                    let probed = self.pending_probed_formats.clone();
+                                    ui.horizontal(|ui| {
+                                        ui.label("画质 / 分辨率");
+                                        egui::ComboBox::from_id_salt("download_info_quality_combo")
+                                            .selected_text(&cur_label)
+                                            .width(260.0)
+                                            .show_ui(ui, |ui| {
+                                                let best_lbl = "最高画质 (自动最佳)".to_string();
                                                 if ui
-                                                    .selectable_label(
-                                                        cur_mode == mode,
-                                                        &opt.label,
-                                                    )
+                                                    .selectable_label(cur_mode == "best", &best_lbl)
                                                     .clicked()
                                                 {
                                                     next_quality_sel =
-                                                        Some((mode, opt.label.clone()));
+                                                        Some(("best".to_string(), best_lbl));
                                                 }
-                                            }
-                                        }
-                                        ui.separator();
-                                        for (mode, lbl) in [
-                                            ("2160", "4K (2160p 上限)"),
-                                            ("1440", "2K (1440p 上限)"),
-                                            ("1080", "1080p Full HD 上限"),
-                                            ("720", "720p HD 上限"),
-                                            ("480", "480p 标清上限"),
-                                            ("360", "360p 流畅上限"),
-                                            ("audio", "仅音频 (最佳音质)"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(cur_mode == mode, lbl)
-                                                .clicked()
-                                            {
-                                                next_quality_sel = Some((
-                                                    mode.to_string(),
-                                                    lbl.to_string(),
-                                                ));
-                                            }
+                                                if !probed.is_empty() {
+                                                    ui.separator();
+                                                    for opt in &probed {
+                                                        let mode = format!("fmt:{}", opt.format_id);
+                                                        if ui
+                                                            .selectable_label(
+                                                                cur_mode == mode,
+                                                                &opt.label,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            next_quality_sel =
+                                                                Some((mode, opt.label.clone()));
+                                                        }
+                                                    }
+                                                }
+                                                ui.separator();
+                                                for (mode, lbl) in [
+                                                    ("2160", "4K (2160p 上限)"),
+                                                    ("1440", "2K (1440p 上限)"),
+                                                    ("1080", "1080p Full HD 上限"),
+                                                    ("720", "720p HD 上限"),
+                                                    ("480", "480p 标清上限"),
+                                                    ("360", "360p 流畅上限"),
+                                                    ("audio", "仅音频 (最佳音质)"),
+                                                ] {
+                                                    if ui
+                                                        .selectable_label(cur_mode == mode, lbl)
+                                                        .clicked()
+                                                    {
+                                                        next_quality_sel = Some((
+                                                            mode.to_string(),
+                                                            lbl.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                !self.pending_format_probe_in_flight,
+                                                egui::Button::new("探测分辨率"),
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_probe = true;
                                         }
                                     });
-                                if ui
-                                    .add_enabled(
-                                        !self.pending_format_probe_in_flight,
-                                        egui::Button::new("探测分辨率"),
-                                    )
-                                    .clicked()
-                                {
-                                    trigger_probe = true;
+                                    if self.pending_format_probe_in_flight {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(20, 100, 190),
+                                            "正在后台探测网站可用清晰度（不影响现在直接点确定）...",
+                                        );
+                                    } else if !self.pending_probed_formats.is_empty() {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(30, 126, 52),
+                                            format!(
+                                                "已从站点获取 {} 档清晰度（下拉可精确点选）",
+                                                self.pending_probed_formats.len()
+                                            ),
+                                        );
+                                    } else if let Some(ref probe_err) = self.pending_format_probe_error {
+                                        let one_line: String = probe_err
+                                            .split_whitespace()
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        let brief: String = one_line.chars().take(120).collect();
+                                        let suffix = if one_line.chars().count() > 120 { "…" } else { "" };
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(160, 100, 20),
+                                            format!(
+                                                "探测提示（仍可用上方预设分辨率）: {}{}",
+                                                brief, suffix
+                                            ),
+                                        );
+                                    }
                                 }
-                            });
-                            if self.pending_format_probe_in_flight {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(20, 100, 190),
-                                    "正在后台探测网站可用清晰度（不影响现在直接点确定）...",
-                                );
-                            } else if !self.pending_probed_formats.is_empty() {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(30, 126, 52),
-                                    format!(
-                                        "已从站点获取 {} 档清晰度（下拉可精确点选）",
-                                        self.pending_probed_formats.len()
-                                    ),
-                                );
-                            } else if let Some(ref probe_err) = self.pending_format_probe_error {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(160, 100, 20),
-                                    format!("探测提示（仍可用上方预设分辨率）: {}", probe_err),
-                                );
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("文件名");
-                            ui.text_edit_singleline(&mut file_name);
-                        });
-                        if let Some((q_mode, q_label)) = next_quality_sel {
-                            self.set_pending_quality_mode(q_mode, q_label);
-                            file_name = self.pending_file_name.clone();
-                            category = self.pending_category.clone();
-                        }
-                        if trigger_probe {
-                            self.start_pending_format_probe();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("保存目录");
-                            ui.text_edit_singleline(&mut directory);
-                        });
-                        egui::ComboBox::from_label("分类")
-                            .selected_text(&category)
-                            .show_ui(ui, |ui| {
-                                for item in categories {
-                                    ui.selectable_value(&mut category, item.to_string(), item);
+                                ui.horizontal(|ui| {
+                                    ui.label("文件名");
+                                    ui.text_edit_singleline(&mut file_name);
+                                });
+                                if let Some((q_mode, q_label)) = next_quality_sel {
+                                    self.set_pending_quality_mode(q_mode, q_label);
+                                    file_name = self.pending_file_name.clone();
+                                    category = self.pending_category.clone();
                                 }
-                            });
-                        egui::ComboBox::from_label("队列")
-                            .selected_text(&queue_id)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut queue_id, "main".to_string(), "main");
-                                ui.selectable_value(&mut queue_id, "sync".to_string(), "sync");
+                                if trigger_probe {
+                                    self.start_pending_format_probe();
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("保存目录");
+                                    ui.text_edit_singleline(&mut directory);
+                                });
+                                egui::ComboBox::from_label("分类")
+                                    .selected_text(&category)
+                                    .show_ui(ui, |ui| {
+                                        for item in categories {
+                                            ui.selectable_value(&mut category, item.to_string(), item);
+                                        }
+                                    });
+                                egui::ComboBox::from_label("队列")
+                                    .selected_text(&queue_id)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut queue_id, "main".to_string(), "main");
+                                        ui.selectable_value(&mut queue_id, "sync".to_string(), "sync");
+                                    });
                             });
                         ui.checkbox(&mut start_now, "立即下载");
                         if !error.is_empty() {
@@ -863,7 +889,7 @@ impl RustCatchDesktopApp {
                 egui::Window::new("选项 (Options)")
                     .open(&mut keep_open)
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
                     .resizable(false)
                     .fixed_size(egui::vec2(640.0, max_scroll_h + 76.0))
                     .show(ctx, |ui| {

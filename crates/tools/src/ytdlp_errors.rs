@@ -79,6 +79,8 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         || lower.contains("age-restricted")
         || lower.contains("passport.weibo.com/visitor")
         || lower.contains("weibo.com/visitor")
+        || lower.contains("fresh cookies")
+        || (lower.contains("cookies") && lower.contains("are needed"))
     {
         YtDlpErrorCategory::AuthRequired
     } else if lower.contains("requested format is not available") || lower.contains("format not found") {
@@ -101,6 +103,8 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
 
     let is_weibo_visitor = lower.contains("passport.weibo.com/visitor")
         || lower.contains("weibo.com/visitor");
+    let is_fresh_cookies_needed = lower.contains("fresh cookies")
+        || (lower.contains("cookies") && lower.contains("are needed"));
     let is_ssl_eof = lower.contains("unexpected_eof_while_reading")
         || lower.contains("eof occurred in violation of protocol");
     let message = match category {
@@ -109,6 +113,9 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         }
         YtDlpErrorCategory::BotBlocked => {
             "目标站点触发人机验证或登录校验（PO Token / BotGuard）；请在 RushDrop 浏览器扩展弹窗点击「同步当前站点 Cookies」，或在「设置 → 选项」配置 cookies.txt / 浏览器 Cookies 来源，也可切换干净代理节点后重试".to_string()
+        }
+        YtDlpErrorCategory::AuthRequired if is_fresh_cookies_needed => {
+            "目标站点需要新鲜浏览器 Cookies 或接口风控拦截（如抖音详情接口 403）；请优先在浏览器播放视频后点击视频右上角 RushDrop 悬浮条下载直链，或在扩展弹窗点击「同步当前站点 Cookies」后重试".to_string()
         }
         YtDlpErrorCategory::AuthRequired if is_weibo_visitor => {
             "微博触发访客/登录校验（或抓取到首页链接而非单条视频）；请先播放视频 1 秒后再点击下载按钮，或打开单条视频页（/tv/show/...），或在设置中配置 cookies.txt 后重试".to_string()

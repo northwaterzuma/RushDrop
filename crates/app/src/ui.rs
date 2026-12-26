@@ -1515,6 +1515,18 @@ impl RustCatchDesktopApp {
     }
 
     pub(crate) fn pending_media_intent(&self) -> Option<MediaIntent> {
+        let has_audio_url = self
+            .pending_audio_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"));
+        if has_audio_url {
+            return if self.pending_quality_mode == "audio" {
+                Some(build_media_intent_from_selection(None, None, true))
+            } else {
+                None
+            };
+        }
         let is_ytdlp = self.pending_media_id.is_some()
             || select_download_engine(&self.pending_url, None, DownloadEngineMode::Auto) == "ytdlp";
         if !is_ytdlp {

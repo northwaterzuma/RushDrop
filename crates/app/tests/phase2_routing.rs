@@ -307,7 +307,7 @@ fn test_ipc_task_add_and_prompt_download_preserve_audio_url() {
     assert!(prompt_resp.ok, "ui.prompt_download failed: {:?}", prompt_resp.error);
     assert_eq!(app.pending_audio_url.as_deref(), Some(audio_url));
     app.pending_start_now = false;
-    assert!(app.confirm_download_info_dialog());
+    assert!(app.confirm_pending_download());
     let prompted_tid = app.last_task_id.clone().unwrap();
     let prompted_rec = app.coordinator.tasks.get(&prompted_tid).unwrap();
     assert_eq!(prompted_rec.source_kind, "direct_http");

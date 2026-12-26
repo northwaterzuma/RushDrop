@@ -103,6 +103,64 @@ pub fn extract_youtube_identity(page_url: &str) -> Option<(String, String)> {
     None
 }
 
+fn is_valid_douyin_id(raw: &str) -> bool {
+    raw.len() >= 10 && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Extracts a numeric Douyin video/note ID from `/video/<id>`, `/note/<id>`, or `?modal_id=<id>`.
+/// Excludes `live.douyin.com` live rooms.
+pub fn extract_douyin_video_id(page_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(page_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !(host == "douyin.com" || host.ends_with(".douyin.com")) || host == "live.douyin.com" {
+        return None;
+    }
+    let path = parsed.path();
+    for prefix in ["/video/", "/note/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let id = rest.split('/').next().unwrap_or("").trim();
+            if is_valid_douyin_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    for (k, v) in parsed.query_pairs() {
+        if k == "modal_id" {
+            let id = v.trim();
+            if is_valid_douyin_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Rewrites non-canonical media URLs that yt-dlp's dedicated extractor rejects into their canonical form.
+/// Currently converts Douyin feed/profile/search `?modal_id=<digits>` URLs to `https://www.douyin.com/video/<digits>`.
+pub fn canonicalize_media_page_url(page_url: &str) -> String {
+    let trimmed = page_url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return trimmed.to_string();
+    };
+    if (host == "douyin.com" || host.ends_with(".douyin.com")) && host != "live.douyin.com" {
+        let path = parsed.path();
+        if !path.starts_with("/video/") && !path.starts_with("/note/") {
+            if let Some(modal_id) = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "modal_id")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|id| is_valid_douyin_id(id))
+            {
+                return format!("https://www.douyin.com/video/{}", modal_id);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn compute_track_fingerprint(video: Option<&FormatChoice>, audio: Option<&FormatChoice>) -> String {
     let v_str = video
         .map(|v| format!("{}:{}:{:?}:{:?}", v.format_id, v.container, v.video_codec, v.size_bytes))

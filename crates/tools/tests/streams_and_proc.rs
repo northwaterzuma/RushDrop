@@ -579,3 +579,61 @@ fn cookies_file_takes_precedence_and_browser_allowlist_blocks_injection() {
         );
     }
 }
+
+#[test]
+fn test_douyin_modal_url_canonicalization_and_ytdlp_argv() {
+    use mdm_tools::{
+        YtdlpCommandOptions, build_ytdlp_command_with_options, build_ytdlp_probe_command,
+        canonicalize_media_page_url, extract_douyin_video_id,
+    };
+
+    let modal_url = "https://www.douyin.com/user/self?from_tab_name=main&modal_id=7721541441248169103&showTab=like";
+    assert_eq!(
+        extract_douyin_video_id(modal_url).as_deref(),
+        Some("7721541441248169103")
+    );
+    assert_eq!(
+        canonicalize_media_page_url(modal_url),
+        "https://www.douyin.com/video/7721541441248169103"
+    );
+    assert_eq!(
+        extract_douyin_video_id("https://live.douyin.com/123456789012?modal_id=7721541441248169103"),
+        None
+    );
+    assert_eq!(
+        canonicalize_media_page_url("https://www.douyin.com/discover?modal_id=abc"),
+        "https://www.douyin.com/discover?modal_id=abc"
+    );
+    assert_eq!(
+        canonicalize_media_page_url("https://www.douyin.com/note/7721541441248169103"),
+        "https://www.douyin.com/note/7721541441248169103"
+    );
+
+    let dl = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg_dir"),
+        Path::new("qjs.exe"),
+        YtdlpCommandOptions::default(),
+        "best",
+        "out.%(ext)s",
+        modal_url,
+        4,
+    )
+    .unwrap();
+    assert_eq!(
+        dl.args.last().map(String::as_str),
+        Some("https://www.douyin.com/video/7721541441248169103")
+    );
+
+    let probe = build_ytdlp_probe_command(
+        Path::new("yt-dlp.exe"),
+        Path::new("qjs.exe"),
+        YtdlpCommandOptions::default(),
+        modal_url,
+    )
+    .unwrap();
+    assert_eq!(
+        probe.args.last().map(String::as_str),
+        Some("https://www.douyin.com/video/7721541441248169103")
+    );
+}

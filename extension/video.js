@@ -108,15 +108,19 @@
   }
 
   const CANDIDATE_SELECTORS =
-    "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
+    "video, bwp-video, xg-video-container, xg-video, .xgplayer, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
   const WEIBO_CONTAINER_SELECTORS =
     '[class*="VideoBox"], [class*="FeedVideo"], [class*="video_box"], [class*="card-video"], [class*="media-video"], [class*="video-player"]';
   const SHADOW_HOST_SELECTORS =
-    "bwp-video, shreddit-player, ytd-player, vm-player, media-controller, mux-player, video-player, d-player";
+    "bwp-video, xg-video, xg-video-container, shreddit-player, ytd-player, vm-player, media-controller, mux-player, video-player, d-player";
 
   function isWeiboHost() {
     const h = (location.hostname || "").toLowerCase();
     return h === "weibo.com" || h.endsWith(".weibo.com") || h === "video.weibo.com";
+  }
+  function isDouyinHost() {
+    const h = (location.hostname || "").toLowerCase();
+    return (h === "douyin.com" || h.endsWith(".douyin.com")) && h !== "live.douyin.com";
   }
   const weiboHost = isWeiboHost();
 
@@ -659,12 +663,33 @@
     return cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0;
   }
 
+  function canonicalizeDouyinVideoUrl(href) {
+    if (!href) return href;
+    try {
+      const parsed = new URL(href);
+      const h = (parsed.hostname || "").toLowerCase();
+      const p = (parsed.pathname || "").toLowerCase();
+      if ((h === "douyin.com" || h.endsWith(".douyin.com")) && h !== "live.douyin.com") {
+        if (!p.startsWith("/video/") && !p.startsWith("/note/")) {
+          const modalId = (parsed.searchParams.get("modal_id") || "").trim();
+          if (/^\d{10,}$/.test(modalId)) {
+            return `https://www.douyin.com/video/${modalId}`;
+          }
+        }
+      }
+    } catch (_) {}
+    return href;
+  }
+
   function isKnownVideoLink(href) {
     if (!href) return false;
     return (
       href.includes("/tv/show/") ||
       href.includes("video.weibo.com") ||
       href.includes("/video/BV") ||
+      /\/video\/\d+/i.test(href) ||
+      /\/note\/\d+/i.test(href) ||
+      /(?:^|[?&])modal_id=\d{10,}(?:&|$)/i.test(href) ||
       href.includes("/watch?v=") ||
       href.includes("/watch/?v=") ||
       href.includes("/shorts/") ||
@@ -817,7 +842,7 @@
       const directAnchor = targetEl.closest && targetEl.closest("a[href]");
       if (directAnchor && directAnchor.href) {
         if (isKnownVideoLink(directAnchor.href)) {
-          videoPageUrl = directAnchor.href;
+          videoPageUrl = canonicalizeDouyinVideoUrl(directAnchor.href);
         } else if (isWeiboPostLink(directAnchor.href)) {
           postPageUrl = directAnchor.href;
         }
@@ -836,12 +861,19 @@
             sharedMultiContainer = cur;
             break;
           }
+          if (isDouyinHost() && typeof cur.getAttribute === "function") {
+            const dyId = (cur.getAttribute("data-e2e-vid") || cur.getAttribute("data-aweme-id") || "").trim();
+            if (/^\d{10,}$/.test(dyId)) {
+              videoPageUrl = `https://www.douyin.com/video/${dyId}`;
+              break;
+            }
+          }
           if (cur.querySelectorAll) {
             const anchors = cur.querySelectorAll("a[href]");
             for (const a of anchors) {
               const href = a.href || "";
               if (isKnownVideoLink(href)) {
-                videoPageUrl = href;
+                videoPageUrl = canonicalizeDouyinVideoUrl(href);
                 break;
               }
               if (!postPageUrl && isWeiboPostLink(href)) {
@@ -867,7 +899,7 @@
         );
         const nearestVideo = pickClosestAnchorForRect(targetRect, videoAnchors, siblingRects);
         if (nearestVideo && nearestVideo.href) {
-          videoPageUrl = nearestVideo.href;
+          videoPageUrl = canonicalizeDouyinVideoUrl(nearestVideo.href);
         } else if (!postPageUrl) {
           const postAnchors = Array.from(sharedMultiContainer.querySelectorAll("a[href]")).filter((a) =>
             isWeiboPostLink(a.href)
@@ -980,6 +1012,14 @@
       cachedFormatsUrl = null;
       cachedFormats = null;
       clearAllBars();
+      if (document.documentElement) {
+        scanAddedSubtree(document.documentElement, 0);
+      }
+      for (const el of Array.from(trackedCandidates)) {
+        if (el && el.isConnected && !dismissedElements.has(el)) {
+          visibleCandidates.add(el);
+        }
+      }
     }
     if (!document.documentElement) return;
     if (document.fullscreenElement) {
@@ -998,7 +1038,13 @@
       const compact = rect.width < 320;
       const barWidth = compact ? 136 : 188;
       const barHeight = 28;
-      const minTop = isWeiboHost() && rect.top < 64 && rect.bottom > 116 ? 64 : 8;
+      const minTop =
+        isDouyinHost() && rect.top < 64 && rect.bottom > 120
+          ? 68
+          : isWeiboHost() && rect.top < 64 && rect.bottom > 116
+          ? 64
+          : 8;
+      const rightInset = isDouyinHost() && rect.width > vw * 0.65 ? 72 : 8;
       // 避开播放器底部 56px 原生控制栏热区，绝不遮挡进度条与全屏按钮。
       const bottomSafeLimit =
         rect.height >= 120
@@ -1006,7 +1052,7 @@
           : vh - barHeight - 8;
       const maxTop = Math.max(minTop, bottomSafeLimit);
       const top = Math.max(minTop, Math.min(rect.top + 8, maxTop));
-      const left = Math.max(8, Math.min(rect.right - barWidth - 8, vw - barWidth - 8));
+      const left = Math.max(8, Math.min(rect.right - barWidth - rightInset, vw - barWidth - rightInset));
       const candidateBox = { left, top, right: left + barWidth, bottom: top + barHeight };
       if (placedRects.some((r) => rectsOverlap(r, candidateBox))) {
         continue;
@@ -1054,11 +1100,19 @@
       }
     }
     scheduleLayoutSync();
+    // Re-sync after short CSS opacity/layout fade-in transitions (e.g. Douyin xgplayer modal/feed).
+    setTimeout(scheduleLayoutSync, 350);
   }
 
   document.addEventListener("play", onCapturedMediaEvent, true);
   document.addEventListener("playing", onCapturedMediaEvent, true);
   document.addEventListener("loadedmetadata", onCapturedMediaEvent, true);
+  document.addEventListener("loadeddata", onCapturedMediaEvent, true);
+  document.addEventListener("canplay", onCapturedMediaEvent, true);
+  // Capture scroll events from inner scroll containers (e.g. Douyin feed/modal containers).
+  document.addEventListener("scroll", scheduleLayoutSync, { passive: true, capture: true });
+  window.addEventListener("popstate", scheduleLayoutSync);
+  window.addEventListener("hashchange", scheduleLayoutSync);
   document.addEventListener(
     "click",
     (ev) => {
@@ -1103,6 +1157,20 @@
       scheduleLayoutSync();
     }
   });
+
+  // Lightweight self-heal scan only when no floating bar is currently mounted (e.g. SPA modal/opacity toggle).
+  if (typeof setInterval === "function" && !(typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__)) {
+    setInterval(() => {
+      if (document.hidden || barRecords.size > 0 || !document.documentElement) return;
+      scanAddedSubtree(document.documentElement, 0);
+      for (const el of Array.from(trackedCandidates)) {
+        if (el && el.isConnected && !dismissedElements.has(el)) {
+          visibleCandidates.add(el);
+        }
+      }
+      scheduleLayoutSync();
+    }, 1500);
+  }
 
   if (typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__) {
     globalThis.__RUSHDROP_TEST_HOOK__.video = {

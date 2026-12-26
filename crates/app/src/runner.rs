@@ -337,7 +337,8 @@ impl WorkerHandle {
         cookies_from_browser: Option<&str>,
         referer: Option<&str>,
     ) -> Result<MediaProbeResult, String> {
-        let trimmed = url.trim();
+        let canonical = mdm_tools::canonicalize_media_page_url(url);
+        let trimmed = canonical.as_str();
         let normalized_net = normalize_network_mode(network_mode);
         let cache_key = format!(
             "{}|{}|{}|{}|{}|{}",

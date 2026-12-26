@@ -73,12 +73,33 @@ async function computeHelloProofHex(secretHex, protocolVersion, challengeId, non
   return bytesToHex(new Uint8Array(sig));
 }
 
-function isCanonicalVideoSitePage(rawUrl) {
+function canonicalizeVideoPageUrl(rawUrl) {
   if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
-    return false;
+    return rawUrl || "";
   }
   try {
     const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const p = parsed.pathname.toLowerCase();
+    if ((host === "douyin.com" || host.endsWith(".douyin.com")) && host !== "live.douyin.com") {
+      if (!p.startsWith("/video/") && !p.startsWith("/note/")) {
+        const modalId = (parsed.searchParams.get("modal_id") || "").trim();
+        if (/^\d{10,}$/.test(modalId)) {
+          return `https://www.douyin.com/video/${modalId}`;
+        }
+      }
+    }
+  } catch (_) {}
+  return rawUrl;
+}
+
+function isCanonicalVideoSitePage(rawUrl) {
+  const normalized = canonicalizeVideoPageUrl(rawUrl);
+  if (!normalized || (!normalized.startsWith("http://") && !normalized.startsWith("https://"))) {
+    return false;
+  }
+  try {
+    const parsed = new URL(normalized);
     const host = parsed.hostname.toLowerCase();
     const p = parsed.pathname.toLowerCase();
     if (host === "youtu.be" && p.length > 1) return true;
@@ -96,7 +117,13 @@ function isCanonicalVideoSitePage(rawUrl) {
       return true;
     }
     if (host === "t.cn" && p.length > 1) return true;
-    if ((host === "douyin.com" || host.endsWith(".douyin.com")) && p.startsWith("/video/")) return true;
+    if (
+      (host === "douyin.com" || host.endsWith(".douyin.com")) &&
+      host !== "live.douyin.com" &&
+      (p.startsWith("/video/") || p.startsWith("/note/"))
+    ) {
+      return true;
+    }
     if ((host === "tiktok.com" || host.endsWith(".tiktok.com")) && p.includes("/video/")) return true;
     if ((host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) && p.includes("/status/")) {
       return true;
@@ -162,6 +189,23 @@ function isFeedOrHomeLandingPage(rawUrl) {
         return true;
       }
     }
+    if ((host === "douyin.com" || host.endsWith(".douyin.com")) && host !== "live.douyin.com") {
+      if (
+        !p.startsWith("/video/") &&
+        !p.startsWith("/note/") &&
+        !/^\d{10,}$/.test((parsed.searchParams.get("modal_id") || "").trim()) &&
+        (p === "/" ||
+          p.startsWith("/discover") ||
+          p.startsWith("/jingxuan") ||
+          p.startsWith("/follow") ||
+          p.startsWith("/friend") ||
+          p.startsWith("/hot") ||
+          p.startsWith("/user/") ||
+          p.startsWith("/search/"))
+      ) {
+        return true;
+      }
+    }
   } catch (_) {}
   return false;
 }
@@ -169,6 +213,10 @@ function isFeedOrHomeLandingPage(rawUrl) {
 function isDashRangeSegmentUrl(parsed) {
   if (!parsed) return false;
   if (parsed.searchParams.has("bytestart") || parsed.searchParams.has("byteend")) {
+    return true;
+  }
+  // Filter ByteDance/Douyin split DASH tracks (e.g. media-video-avc1, media-video-hvc1, media-audio-und-mp4a).
+  if (/\/media-(?:video|audio)-[a-z0-9_-]+(?:$|[/?])/i.test(parsed.pathname || "")) {
     return true;
   }
   const host = parsed.hostname.toLowerCase();
@@ -736,12 +784,20 @@ export async function executeTwoPhaseHandoff(bridgeClient, installationId, profi
 }
 
 function filenameFromUrl(rawUrl, fallbackExt) {
+  const safeExt =
+    !fallbackExt || fallbackExt === "hls" || fallbackExt === "dash" || fallbackExt === "video"
+      ? "mp4"
+      : fallbackExt;
   try {
     const u = new URL(rawUrl);
     const tail = u.pathname.split("/").filter(Boolean).pop();
-    if (tail) return decodeURIComponent(tail);
+    if (tail) {
+      const decoded = decodeURIComponent(tail);
+      if (/\.[a-z0-9]{2,5}$/i.test(decoded)) return decoded;
+      return `${decoded}.${safeExt}`;
+    }
   } catch (_) {}
-  return `media.${fallbackExt || "bin"}`;
+  return `media.${safeExt || "bin"}`;
 }
 
 function filenameFromTitle(rawTitle, fallbackExt = "mp4") {
@@ -849,10 +905,11 @@ export function pickBestSniffedMedia(tabId, opts = null) {
 }
 
 export function resolveDownloadTargetForMessage(msg, tabId, tabUrl, tabTitle = "") {
-  const pageUrl = tabUrl || msg.pageUrl || "";
+  const pageUrl = canonicalizeVideoPageUrl(tabUrl || msg.pageUrl || "");
   const pageTitle = msg.title || tabTitle || "";
+  const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
   const cardVideoUrl =
-    msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
+    rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
   if (isCanonicalVideoSitePage(pageUrl)) {
     return { ok: true, targetUrl: pageUrl, kind: "page_url", hint: "", referer: null };
   }
@@ -1113,7 +1170,14 @@ const PRIORITY_COOKIE_NAMES = new Set([
   "DedeUserID",
   "buvid3",
   "SUB",
-  "SUBP"
+  "SUBP",
+  "sessionid",
+  "sessionid_ss",
+  "ttwid",
+  "s_v_web_id",
+  "passport_csrf_token",
+  "odin_tt",
+  "uid_tt"
 ]);
 
 function isRelevantGoogleCookieDomain(rawDomain) {
@@ -1252,6 +1316,10 @@ if (typeof globalThis !== "undefined" && globalThis.__RUSHDROP_TEST_HOOK__) {
     tabMediaCandidates,
     getNavEpoch,
     bumpNavEpoch,
+    canonicalizeVideoPageUrl,
+    isCanonicalVideoSitePage,
+    isMediaResourceUrl,
+    filenameFromUrl,
     pickBestSniffedMedia,
     resolveDownloadTargetForMessage
   };
@@ -1268,8 +1336,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "rushdrop.probe_formats") {
-        const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
-        const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
+        const pageUrl = canonicalizeVideoPageUrl((sender.tab && sender.tab.url) || msg.pageUrl);
+        const rawCardVideoUrl = msg.videoPageUrl ? canonicalizeVideoPageUrl(msg.videoPageUrl) : null;
+        const cardVideoUrl = rawCardVideoUrl && isCanonicalVideoSitePage(rawCardVideoUrl) ? rawCardVideoUrl : null;
         let probeUrl = null;
         let probeReferer = null;
         if (isCanonicalVideoSitePage(pageUrl)) {
@@ -1386,7 +1455,8 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "send_page_url") {
-        const res = await sendDirectTaskToCore(msg.pageUrl, "", msg.pageUrl, "page_url");
+        const canonicalPageUrl = canonicalizeVideoPageUrl(msg.pageUrl);
+        const res = await sendDirectTaskToCore(canonicalPageUrl, "", canonicalPageUrl, "page_url", true);
         sendResponse(res);
       }
       } catch (err) {

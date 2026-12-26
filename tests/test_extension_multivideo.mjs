@@ -20,11 +20,15 @@ function makeElement(tagName, opts = {}) {
     ended: Boolean(opts.ended),
     currentTime: Number(opts.currentTime || 0),
     className: opts.className || "",
+    attrs: opts.attrs || {},
     children: [],
     parentElement: null,
     isConnected: true,
     shadowRoot: null,
     rect: opts.rect || { left: 0, top: 0, right: 320, bottom: 240, width: 320, height: 240 },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    },
     appendChild(child) {
       child.parentElement = this;
       this.children.push(child);
@@ -260,4 +264,87 @@ const resolvedB = resolveDownloadTargetForMessage(
 assert.equal(resolvedB.ok, true);
 assert.equal(resolvedB.targetUrl, "https://cdn.example.com/videoB/playlist.m3u8");
 
-console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=4");
+// 4. Douyin modal_id canonicalization, split DASH track filtering, filename extension, and xgplayer card ID extraction.
+{
+  const { canonicalizeVideoPageUrl, isCanonicalVideoSitePage, isMediaResourceUrl, filenameFromUrl } =
+    bgHook.background;
+
+  const modalUrl =
+    "https://www.douyin.com/user/self?from_tab_name=main&modal_id=7721541441248169103&showTab=like";
+  assert.equal(
+    canonicalizeVideoPageUrl(modalUrl),
+    "https://www.douyin.com/video/7721541441248169103"
+  );
+  assert.equal(isCanonicalVideoSitePage(modalUrl), true);
+  assert.equal(isCanonicalVideoSitePage("https://live.douyin.com/123456?modal_id=7721541441248169103"), false);
+
+  const resolvedDy = resolveDownloadTargetForMessage(
+    {
+      srcUrl: "blob:https://www.douyin.com/xyz",
+      multiVideoPage: true,
+      clickedVideoIsPlaying: false,
+      anotherVideoIsPlaying: true
+    },
+    tabId,
+    modalUrl,
+    "Douyin"
+  );
+  assert.equal(resolvedDy.ok, true);
+  assert.equal(resolvedDy.targetUrl, "https://www.douyin.com/video/7721541441248169103");
+  assert.equal(resolvedDy.kind, "page_url");
+
+  // Split DASH tracks without extension must be rejected by the sniffer.
+  const dashHeaders = [
+    { name: "content-type", value: "video/mp4" },
+    { name: "content-length", value: "9343109" }
+  ];
+  assert.equal(
+    isMediaResourceUrl("https://v26-web.douyinvod.com/abc/media-video-avc1", dashHeaders),
+    null
+  );
+  assert.equal(
+    isMediaResourceUrl("https://v26-web.douyinvod.com/abc/media-audio-und-mp4a", dashHeaders),
+    null
+  );
+
+  // Extensionless video URLs receive .mp4 fallback instead of bare names.
+  assert.equal(
+    filenameFromUrl("https://v26-web.douyinvod.com/abc/play_item", "video"),
+    "play_item.mp4"
+  );
+  assert.equal(
+    filenameFromUrl("https://cdn.example.com/clip.mp4", "mp4"),
+    "clip.mp4"
+  );
+
+  // Douyin xg-video-container card with data-e2e-vid resolves to canonical /video/<id>.
+  const body = makeElement("body");
+  const feed = makeElement("div");
+  const item1 = makeElement("div", { attrs: { "data-e2e-vid": "7721541441248169101" } });
+  const xg1 = makeElement("xg-video-container");
+  const v1 = makeElement("video", { src: "blob:https://www.douyin.com/111" });
+  xg1.appendChild(v1);
+  item1.appendChild(xg1);
+
+  const item2 = makeElement("div", { attrs: { "data-e2e-vid": "7721541441248169102" } });
+  const xg2 = makeElement("xg-video-container");
+  const v2 = makeElement("video", { src: "blob:https://www.douyin.com/222" });
+  xg2.appendChild(v2);
+  item2.appendChild(xg2);
+
+  feed.appendChild(item1);
+  feed.appendChild(item2);
+  body.appendChild(feed);
+
+  const { extractVideoMetadata } = loadVideoScript(body, "https://www.douyin.com/jingxuan");
+  assert.equal(
+    extractVideoMetadata(xg1).videoPageUrl,
+    "https://www.douyin.com/video/7721541441248169101"
+  );
+  assert.equal(
+    extractVideoMetadata(v2).videoPageUrl,
+    "https://www.douyin.com/video/7721541441248169102"
+  );
+}
+
+console.log("EXTENSION_MULTIVIDEO_TEST_OK cases=8");

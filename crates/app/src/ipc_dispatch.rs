@@ -16,7 +16,9 @@ use mdm_ipc::{
     sanitize_file_name,
 };
 use mdm_tools::ComponentLockManifest;
-use mdm_tools::video::extract_youtube_identity;
+use mdm_tools::video::{
+    canonicalize_media_page_url, extract_douyin_video_id, extract_youtube_identity,
+};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -74,6 +76,9 @@ fn infer_filename_for_url(
 ) -> String {
     if let Some(id) = media_id {
         return format!("youtube_{}.mp4", safe_file_stem(id));
+    }
+    if let Some(dy_id) = extract_douyin_video_id(parsed.as_str()) {
+        return format!("douyin_{}.mp4", safe_file_stem(&dy_id));
     }
     let last_segment = parsed
         .path_segments()
@@ -567,6 +572,8 @@ impl RustCatchDesktopApp {
                 "URL appears to contain multiple concatenated links; clear and paste a single URL",
             );
         }
+        let normalized_url = canonicalize_media_page_url(raw_url);
+        let raw_url = normalized_url.as_str();
         let parsed = match url::Url::parse(raw_url) {
             Ok(u) if matches!(u.scheme(), "http" | "https" | "ftp" | "ftps" | "magnet") => u,
             Ok(u) if u.scheme().eq_ignore_ascii_case("sftp") => {

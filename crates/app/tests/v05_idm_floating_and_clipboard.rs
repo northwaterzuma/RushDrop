@@ -475,3 +475,18 @@ fn sync_extension_directory_copies_updates_and_prunes_stale_files() {
     // Self-sync is a safe no-op returning 0.
     assert_eq!(mdm_app::autostart::sync_extension_directory(&dst, &dst).unwrap(), 0);
 }
+
+#[test]
+fn douyin_modal_url_canonicalizes_and_infers_video_filename() {
+    let dir = temp_dir("rushdrop-douyin-modal");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    let modal_url =
+        "https://www.douyin.com/user/self?from_tab_name=main&modal_id=7721541441248169103&showTab=like";
+    assert!(app.prepare_add_url(modal_url));
+    assert_eq!(
+        app.pending_url,
+        "https://www.douyin.com/video/7721541441248169103"
+    );
+    assert_eq!(app.pending_file_name, "douyin_7721541441248169103.mp4");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -163,6 +163,7 @@ pub fn build_ytdlp_command_with_options(
             retry_after_ms: None,
         });
     }
+    let canonical_url = crate::video::canonicalize_media_page_url(page_url);
     let mut args = vec![
         "--ignore-config".to_string(),
         "--no-Playlist".to_ascii_lowercase(),
@@ -199,7 +200,7 @@ pub fn build_ytdlp_command_with_options(
         "-o".to_string(),
         output_template.to_string(),
         "--".to_string(),
-        page_url.to_string(),
+        canonical_url,
     ]);
 
     let clean_env = build_ytdlp_clean_env(deno_bin);
@@ -252,11 +253,12 @@ pub fn build_ytdlp_probe_command(
         "--skip-download".to_string(),
     ];
     push_ytdlp_common_options(&mut args, &options)?;
+    let canonical_url = crate::video::canonicalize_media_page_url(page_url);
     args.extend([
         "--js-runtimes".to_string(),
         js_runtime_arg(deno_bin),
         "--".to_string(),
-        page_url.to_string(),
+        canonical_url,
     ]);
     Ok(ControlledCommandSpec {
         executable: ytdlp_bin.to_string_lossy().to_string(),

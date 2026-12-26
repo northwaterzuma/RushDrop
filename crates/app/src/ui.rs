@@ -25,7 +25,9 @@ use mdm_ipc::{
     Replayability, ResponseStatus, SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState,
     sanitize_file_name,
 };
-use mdm_tools::video::extract_youtube_identity;
+use mdm_tools::video::{
+    canonicalize_media_page_url, extract_douyin_video_id, extract_youtube_identity,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1319,7 +1321,8 @@ impl RustCatchDesktopApp {
                 Some("地址栏疑似拼接了多个网址，请先清空输入框再重新粘贴单个链接".to_string());
             return false;
         }
-        let parsed = match url::Url::parse(trimmed) {
+        let normalized = canonicalize_media_page_url(trimmed);
+        let parsed = match url::Url::parse(&normalized) {
             Ok(parsed) => parsed,
             Err(_) => {
                 self.dialog_error = Some(format!("地址格式无效: {}", trimmed));
@@ -1340,11 +1343,15 @@ impl RustCatchDesktopApp {
             return false;
         }
 
-        let identity = extract_youtube_identity(trimmed);
+        let identity = extract_youtube_identity(&normalized);
+        let douyin_id = extract_douyin_video_id(&normalized);
         let is_media_site = identity.is_some()
-            || select_download_engine(trimmed, None, DownloadEngineMode::Auto) == "ytdlp";
+            || douyin_id.is_some()
+            || select_download_engine(&normalized, None, DownloadEngineMode::Auto) == "ytdlp";
         let file_name = if let Some((_, media_id)) = &identity {
             format!("youtube_{}.mp4", safe_file_stem(media_id))
+        } else if let Some(dy_id) = &douyin_id {
+            format!("douyin_{}.mp4", safe_file_stem(dy_id))
         } else {
             let last_segment = parsed
                 .path_segments()
@@ -1365,14 +1372,14 @@ impl RustCatchDesktopApp {
             return false;
         }
 
-        self.add_url_input = trimmed.to_string();
+        self.add_url_input = normalized.clone();
         self.pending_task_id = None;
         self.pending_prompt_source = None;
         self.pending_referer = referer
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        self.pending_url = trimmed.to_string();
+        self.pending_url = normalized;
         self.pending_category =
             infer_category_with_rules(&file_name, is_media_site, &self.category_rules);
         self.pending_file_name = file_name;

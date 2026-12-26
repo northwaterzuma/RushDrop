@@ -2294,7 +2294,9 @@ where
     let mut hasher = do_hash.then(Sha256::new);
     let mut written = 0u64;
     let started_at = Instant::now();
-    let mut last_emit = Instant::now();
+    let mut last_emit = started_at
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or(started_at);
 
     while let Some(chunk) = resp
         .chunk()
@@ -2636,7 +2638,9 @@ where
         active_workers: 0,
         resumed_from_bytes,
         started_at: now_init,
-        last_progress_emit: now_init,
+        last_progress_emit: now_init
+            .checked_sub(Duration::from_millis(200))
+            .unwrap_or(now_init),
         speed_window_at: now_init,
         speed_window_bytes: resumed_from_bytes,
         last_speed_bps: 0,

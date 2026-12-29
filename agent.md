@@ -49,8 +49,8 @@
 ## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
 
 ### 1. `task` —— 下载任务全生命周期管理
-- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..32>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
-  - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..32>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--pool] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+  - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--pool` 直接加入缓冲下载池（`pending_urls.txt`）；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
   - **支持协议与认证**：
     - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
     - `ftp://` / `ftps://`：原生 FTP/FTPS 引擎支持 `EPSV`/`PASV`、`FEAT` 协商、`USER`/`PASS` 脱敏、`MDTM`/`SIZE` + `REST` 断点续传（服务端文件变更时自动从 0 重置 `.part`）。`ftps://host[:990]/...` 使用隐式 TLS，`ftps://host:<非990端口>/...` 使用显式 `AUTH TLS` + `PBSZ 0` + `PROT P` 并拒绝降级明文。
@@ -99,7 +99,7 @@
 ### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
 - `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。
 - `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
-- `ui open-dialog <add|info|options|scheduler|grabber|zip|browser|log|about>`：唤起对应界面弹窗。
+- `ui open-dialog <add|info|options|scheduler|grabber|zip|browser|pool|lan_drop|log|about>`：唤起对应界面弹窗。
 - `ui prompt-download <url> [--filename <name>] [--out-dir <dir>] [--max-height <px>] [--format-id <id>] [--audio-only] [--referer <url>]`：从托盘恢复并置顶主窗口，立即弹出预填好地址、文件名与画质/分辨率选择的“下载信息”确认框（供浏览器扩展/外部脚本实现 IDM 式一键弹框）。
 - `ui close-dialog`：关闭当前弹窗。
 - `ui show`：从托盘显示并恢复主窗口焦点。
@@ -157,6 +157,17 @@
 - `aria2 enable [--port <N>] [--allow-origin <origin>...]`：启用兼容服务（默认端口 `6800`，首次启用自动生成 32B 随机 hex Secret）。
 - `aria2 disable`：关闭服务并释放监听端口。
 - `aria2 rotate-secret`：轮换 Secret 并热重启服务。
+
+### 19. `pool` —— 缓冲下载池（文本文件 + 定时长间隔 + 自动清理 + AI 自动入池）
+- 默认链接文件：`<data_dir>/pool/pending_urls.txt`（每行一条 URL，`#` 开头为注释，支持记事本直接增删）；附加元信息在同目录 `pool_meta.json`，达重试上限的失败条目迁至 `failed_urls.txt`。下载**落盘完成后**自动清除对应行。
+- MCP 工具 `downloads_add` 在 `ai_auto_pool=true`（默认）时自动写入缓冲池（传 `immediate: true` 可绕过并立即下载）；同时提供 `pool_add`、`pool_list`、`pool_remove`、`pool_clear`、`pool_configure`、`pool_trigger`。
+- `pool add [urls...] [--text-file <urls.txt>] [--filename <name>] [--out-dir <dir>] [--category <cat>] [--referer <url>]`：批量校验去重加入缓冲池。
+- `pool list`：查询缓冲池文件路径、待下/进行中/失败列表、冷却剩余秒数与时段状态。
+- `pool remove <url>`：从 `pending_urls.txt` 移除单条链接。
+- `pool clear [--include-failed]`：清空待下载链接（可选一并清空失败记录）。
+- `pool config [--enabled <true|false>] [--ai-auto-pool <true|false>] [--interval-seconds <N>] [--max-active <1..8>] [--window-enabled <true|false>] [--window-start <HH:MM>] [--window-end <HH:MM>] [--max-retries <1..20>] [--pool-file <path>]`：配置定时自动下载、防阻塞长间隔、最大并行数、每日时段窗口（支持跨午夜）与自定义池文件。
+- `pool trigger [--max-count <1..8>]`：忽略冷却/时段窗口，立即放行指定数量的待下载任务。
+- `pool requeue-failed`：将 `failed_urls.txt` 中的失败链接重新投回 `pending_urls.txt`。
 
 ---
 

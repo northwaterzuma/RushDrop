@@ -5,6 +5,13 @@ use crate::model::{
     EDITABLE_CATEGORIES, default_category_rules, format_extension_list,
     infer_category_with_rules, normalize_category_rules, normalize_extension_list,
 };
+use crate::pool::{
+    DownloadPoolConfig, PoolAddResult, PoolEntryMeta, PoolFailedEntry, PoolPaths,
+    add_urls_to_pool, clear_pool, cooldown_remaining_secs, current_local_minutes,
+    ensure_pool_files_exist, is_within_window, load_pool_meta, parse_bulk_pool_text,
+    read_pending_urls, record_failed_to_file, remove_url_from_pool, resolve_pool_paths,
+    save_pool_meta,
+};
 use crate::runner::{
     DownloadEngineMode, StartRequest, WorkerEvent, WorkerHandle, select_download_engine,
     spawn_worker_with_config,
@@ -61,6 +68,7 @@ pub enum UiDialog {
     ZipPreview,
     BrowserIntegration,
     LanDrop,
+    DownloadPool,
     TaskLog,
     About,
 }
@@ -83,6 +91,7 @@ pub enum AppAction {
     OpenGrabber,
     OpenZipPreview,
     OpenBrowserIntegration,
+    OpenDownloadPool,
     OpenLanDrop,
     OpenTaskLog,
     ClearLog,
@@ -292,6 +301,20 @@ pub struct RustCatchDesktopApp {
     pub aria2_rpc_server: Option<crate::aria2_compat::Aria2RpcServer>,
     pub aria2_rpc_rx: Option<Receiver<crate::aria2_compat::PendingAria2Call>>,
     pub ipc_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub download_pool_config: DownloadPoolConfig,
+    pub pool_input_text: String,
+    pub pool_interval_value: String,
+    pub pool_interval_unit: u8,
+    pub pool_max_active_input: String,
+    pub pool_window_start_input: String,
+    pub pool_window_end_input: String,
+    pub pool_max_retries_input: String,
+    pub pool_file_override_input: String,
+    pub pool_cached_pending_count: usize,
+    pub pool_cached_failed_count: usize,
+    pub pool_cached_status: Option<serde_json::Value>,
+    pub pool_last_tick_at: Option<Instant>,
+    pub pool_status_notice: Option<String>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -445,6 +468,20 @@ impl Default for RustCatchDesktopApp {
             aria2_rpc_server: None,
             aria2_rpc_rx: None,
             ipc_wake_cb: None,
+            download_pool_config: DownloadPoolConfig::default(),
+            pool_input_text: String::new(),
+            pool_interval_value: "60".to_string(),
+            pool_interval_unit: 0,
+            pool_max_active_input: "1".to_string(),
+            pool_window_start_input: "02:00".to_string(),
+            pool_window_end_input: "07:00".to_string(),
+            pool_max_retries_input: "3".to_string(),
+            pool_file_override_input: String::new(),
+            pool_cached_pending_count: 0,
+            pool_cached_failed_count: 0,
+            pool_cached_status: None,
+            pool_last_tick_at: None,
+            pool_status_notice: None,
         }
     }
 }
@@ -716,6 +753,20 @@ impl RustCatchDesktopApp {
             aria2_rpc_server: None,
             aria2_rpc_rx: None,
             ipc_wake_cb: None,
+            download_pool_config: DownloadPoolConfig::default(),
+            pool_input_text: String::new(),
+            pool_interval_value: "60".to_string(),
+            pool_interval_unit: 0,
+            pool_max_active_input: "1".to_string(),
+            pool_window_start_input: "02:00".to_string(),
+            pool_window_end_input: "07:00".to_string(),
+            pool_max_retries_input: "3".to_string(),
+            pool_file_override_input: String::new(),
+            pool_cached_pending_count: 0,
+            pool_cached_failed_count: 0,
+            pool_cached_status: None,
+            pool_last_tick_at: None,
+            pool_status_notice: None,
         };
 
         match state_store.load() {
@@ -767,6 +818,11 @@ impl RustCatchDesktopApp {
                 };
                 app.lan_drop_port_input = app.lan_drop_port.to_string();
                 app.lan_drop_token = persisted.lan_drop_token.clone().unwrap_or_default();
+                app.download_pool_config = persisted.download_pool.clone();
+                app.download_pool_config.max_active = app.download_pool_config.max_active.clamp(1, 8);
+                app.download_pool_config.max_retries = app.download_pool_config.max_retries.clamp(1, 20);
+                app.sync_pool_draft_from_config();
+                app.refresh_pool_status_cache();
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -845,6 +901,7 @@ impl RustCatchDesktopApp {
             } else {
                 Some(self.lan_drop_token.trim().to_string())
             },
+            download_pool: self.download_pool_config.clone(),
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -1245,6 +1302,7 @@ impl RustCatchDesktopApp {
                                 );
                             }
                         }
+                        self.on_pool_task_completed(&task_id);
                         self.persist_task_upsert(&task_id);
                     }
                     Err(error) => self.push_log(
@@ -1263,6 +1321,7 @@ impl RustCatchDesktopApp {
                     &task_id,
                     format!("后台进程树已终止 (attempt={})", attempt_id),
                 );
+                self.on_pool_task_cancelled(&task_id);
                 self.persist_task_upsert(&task_id);
             }
             WorkerEvent::Failed {
@@ -1281,7 +1340,8 @@ impl RustCatchDesktopApp {
                         format!("失败事件被拒绝: {}", reject.message),
                     );
                 }
-                self.push_log(LogLevel::Error, &task_id, message);
+                self.push_log(LogLevel::Error, &task_id, &message);
+                self.on_pool_task_failed(&task_id, &message);
                 self.persist_task_upsert(&task_id);
             }
         }
@@ -2532,6 +2592,729 @@ impl RustCatchDesktopApp {
         self.browser_integration_status = Some((true, "已移除 Chrome & Edge 桥接注册".to_string()));
     }
 
+    pub fn pool_data_dir(&self) -> PathBuf {
+        self.state_store
+            .as_ref()
+            .map(|s| s.root_dir().to_path_buf())
+            .unwrap_or_else(crate::store::default_data_directory)
+    }
+
+    pub fn pool_paths(&self) -> PoolPaths {
+        resolve_pool_paths(&self.pool_data_dir(), &self.download_pool_config)
+    }
+
+    pub fn sync_pool_draft_from_config(&mut self) {
+        let secs = self.download_pool_config.interval_seconds;
+        if secs > 0 && secs % 3600 == 0 {
+            self.pool_interval_value = (secs / 3600).to_string();
+            self.pool_interval_unit = 2;
+        } else if secs > 0 && secs % 60 == 0 {
+            self.pool_interval_value = (secs / 60).to_string();
+            self.pool_interval_unit = 1;
+        } else {
+            self.pool_interval_value = secs.to_string();
+            self.pool_interval_unit = 0;
+        }
+        self.pool_max_active_input = self.download_pool_config.max_active.clamp(1, 8).to_string();
+        self.pool_window_start_input = self.download_pool_config.window_start_hhmm.clone();
+        self.pool_window_end_input = self.download_pool_config.window_end_hhmm.clone();
+        self.pool_max_retries_input = self.download_pool_config.max_retries.clamp(1, 20).to_string();
+        self.pool_file_override_input = self
+            .download_pool_config
+            .pool_file_override
+            .clone()
+            .unwrap_or_default();
+    }
+
+    pub fn apply_pool_config_draft(&mut self) -> Result<(), String> {
+        let val: u64 = self
+            .pool_interval_value
+            .trim()
+            .parse()
+            .map_err(|_| "任务间隔时长必须为非负整数".to_string())?;
+        let mult = match self.pool_interval_unit {
+            1 => 60u64,
+            2 => 3600u64,
+            _ => 1u64,
+        };
+        self.download_pool_config.interval_seconds = val.saturating_mul(mult);
+        let max_active = self
+            .pool_max_active_input
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "最大并行数必须为 1～8".to_string())?
+            .clamp(1, 8);
+        self.download_pool_config.max_active = max_active;
+        let max_retries = self
+            .pool_max_retries_input
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "最大重试次数必须为 1～20".to_string())?
+            .clamp(1, 20);
+        self.download_pool_config.max_retries = max_retries;
+        let start = self.pool_window_start_input.trim().to_string();
+        let end = self.pool_window_end_input.trim().to_string();
+        if self.download_pool_config.window_enabled
+            && (crate::pool::parse_hhmm_minutes(&start).is_none()
+                || crate::pool::parse_hhmm_minutes(&end).is_none())
+        {
+            return Err("定时时间窗格式必须为 HH:MM（例如 02:00 / 07:00）".to_string());
+        }
+        self.download_pool_config.window_start_hhmm = start;
+        self.download_pool_config.window_end_hhmm = end;
+        let ov = self.pool_file_override_input.trim();
+        self.download_pool_config.pool_file_override = if ov.is_empty() {
+            None
+        } else {
+            Some(ov.to_string())
+        };
+        let paths = self.pool_paths();
+        let _ = ensure_pool_files_exist(&paths);
+        self.persist_state();
+        self.refresh_pool_status_cache();
+        self.pool_status_notice = Some("缓冲下载池配置已保存".to_string());
+        Ok(())
+    }
+
+    pub fn open_pool_directory(&mut self) {
+        let paths = self.pool_paths();
+        if let Err(err) = ensure_pool_files_exist(&paths) {
+            self.pool_status_notice = Some(format!("创建缓冲池目录失败: {}", err));
+            return;
+        }
+        if let Err(err) = Self::spawn_os_open_path(&paths.pool_dir, true, false) {
+            self.pool_status_notice = Some(format!("打开缓冲池目录失败: {}", err));
+        } else {
+            self.pool_status_notice = Some(format!("已打开缓冲池目录: {}", paths.pool_dir.display()));
+        }
+    }
+
+    pub fn pool_add_entries(&mut self, items: Vec<PoolEntryMeta>) -> Result<PoolAddResult, String> {
+        let paths = self.pool_paths();
+        ensure_pool_files_exist(&paths)
+            .map_err(|e| format!("初始化缓冲池文件失败: {}", e))?;
+        let res = add_urls_to_pool(&paths.pool_file, &paths.meta_file, items)
+            .map_err(|e| format!("写入缓冲池失败: {}", e))?;
+        self.refresh_pool_status_cache();
+        if res.added_count > 0 {
+            self.push_log(
+                LogLevel::Info,
+                "pool",
+                format!(
+                    "已加入缓冲下载池 {} 条（跳过重复 {} 条，无效 {} 条，当前共 {} 条）",
+                    res.added_count, res.skipped_duplicates, res.invalid_count, res.pool_size
+                ),
+            );
+            if let Some(ref wake) = self.ipc_wake_cb {
+                wake();
+            }
+        }
+        Ok(res)
+    }
+
+    pub fn pool_add_bulk_text(&mut self, raw: &str, source: &str) -> Result<PoolAddResult, String> {
+        let (items, invalid_pre) = parse_bulk_pool_text(raw, source);
+        let mut res = self.pool_add_entries(items)?;
+        res.invalid_count += invalid_pre;
+        Ok(res)
+    }
+
+    pub fn pool_remove_url(&mut self, url: &str) -> Result<bool, String> {
+        let paths = self.pool_paths();
+        let removed = remove_url_from_pool(&paths.pool_file, &paths.meta_file, url)
+            .map_err(|e| format!("移除缓冲池链接失败: {}", e))?;
+        self.refresh_pool_status_cache();
+        Ok(removed)
+    }
+
+    pub fn pool_clear(&mut self, include_failed: bool) -> Result<(), String> {
+        let paths = self.pool_paths();
+        clear_pool(&paths.pool_file, &paths.meta_file, &paths.failed_file, include_failed)
+            .map_err(|e| format!("清空缓冲池失败: {}", e))?;
+        self.refresh_pool_status_cache();
+        self.push_log(LogLevel::Info, "pool", "缓冲下载池已清空");
+        Ok(())
+    }
+
+    pub fn pool_requeue_failed(&mut self) -> Result<PoolAddResult, String> {
+        let paths = self.pool_paths();
+        let mut meta = load_pool_meta(&paths.meta_file);
+        if meta.failed.is_empty() {
+            return Ok(PoolAddResult {
+                added_count: 0,
+                skipped_duplicates: 0,
+                invalid_count: 0,
+                pool_size: read_pending_urls(&paths.pool_file).len(),
+            });
+        }
+        let items: Vec<PoolEntryMeta> = meta
+            .failed
+            .drain(..)
+            .map(|f| PoolEntryMeta {
+                url: f.url,
+                source: "requeue".to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let _ = save_pool_meta(&paths.meta_file, &meta);
+        if paths.failed_file.exists() {
+            let _ = std::fs::remove_file(&paths.failed_file);
+        }
+        self.pool_add_entries(items)
+    }
+
+    pub fn pool_list_status(&mut self) -> serde_json::Value {
+        let paths = self.pool_paths();
+        let urls = read_pending_urls(&paths.pool_file);
+        let meta = load_pool_meta(&paths.meta_file);
+        let now_ms = now_epoch_ms();
+        let cooldown = cooldown_remaining_secs(&self.download_pool_config, &meta, now_ms);
+        let in_window = is_within_window(&self.download_pool_config, current_local_minutes());
+
+        let mut active_count = 0usize;
+        let items: Vec<serde_json::Value> = urls
+            .iter()
+            .map(|u| {
+                let em = meta.entries.get(u);
+                let active_tid = em.and_then(|e| e.active_task_id.clone());
+                let task_state = active_tid
+                    .as_deref()
+                    .and_then(|tid| self.coordinator.tasks.get(tid))
+                    .map(|t| t.state);
+                let is_active = matches!(
+                    task_state,
+                    Some(
+                        TaskState::Queued
+                            | TaskState::Resolving
+                            | TaskState::Running
+                            | TaskState::Finishing
+                            | TaskState::Pausing
+                            | TaskState::Cancelling
+                    )
+                );
+                if is_active {
+                    active_count += 1;
+                }
+                let pool_state = if is_active {
+                    "downloading"
+                } else if !in_window && self.download_pool_config.window_enabled {
+                    "waiting_window"
+                } else if cooldown > 0 {
+                    "cooldown"
+                } else {
+                    "waiting"
+                };
+                serde_json::json!({
+                    "url": u,
+                    "source": em.map(|e| e.source.as_str()).unwrap_or("file"),
+                    "filename": em.and_then(|e| e.filename.clone()),
+                    "out_dir": em.and_then(|e| e.out_dir.clone()),
+                    "retry_count": em.map(|e| e.retry_count).unwrap_or(0),
+                    "last_error": em.and_then(|e| e.last_error.clone()),
+                    "active_task_id": if is_active { active_tid } else { None },
+                    "pool_state": pool_state,
+                })
+            })
+            .collect();
+
+        let status = serde_json::json!({
+            "pool_file": paths.pool_file.to_string_lossy(),
+            "pool_dir": paths.pool_dir.to_string_lossy(),
+            "failed_file": paths.failed_file.to_string_lossy(),
+            "config": self.download_pool_config,
+            "pending_count": items.len(),
+            "active_count": active_count,
+            "failed_count": meta.failed.len(),
+            "cooldown_remaining_secs": cooldown,
+            "in_window": in_window,
+            "last_dispatch_epoch_ms": meta.last_dispatch_epoch_ms,
+            "last_completed_epoch_ms": meta.last_completed_epoch_ms,
+            "items": items,
+            "failed": meta.failed,
+        });
+        self.pool_cached_pending_count = urls.len();
+        self.pool_cached_failed_count = meta.failed.len();
+        self.pool_cached_status = Some(status.clone());
+        status
+    }
+
+    pub fn refresh_pool_status_cache(&mut self) {
+        let _ = self.pool_list_status();
+    }
+
+    fn start_task_from_pool_entry(&mut self, entry: &PoolEntryMeta) -> Result<String, String> {
+        let raw_url = canonicalize_media_page_url(&entry.url);
+        if raw_url.to_ascii_lowercase().starts_with("hf://")
+            || mdm_tools::is_huggingface_url(&raw_url)
+        {
+            let target = mdm_tools::parse_hf_target(&raw_url, &self.hf_endpoint)
+                .ok_or_else(|| format!("无效的 Hugging Face 链接: {}", raw_url))?;
+            let dir_ref = entry
+                .out_dir
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(self.effective_download_dir()));
+            let hint = entry
+                .filename
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| target.repo_id.replace('/', "__"));
+            let source = SourceSpec::HuggingFace {
+                repo_id: target.repo_id,
+                repo_type: target.repo_type.as_str().to_string(),
+                revision: target.revision,
+                endpoint: target.endpoint,
+                include_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+            };
+            let output = OutputPolicy {
+                directory_policy: DirectoryPolicy::UserSelected,
+                file_name_hint: hint,
+                directory_ref: dir_ref,
+                queue_id: Some("pool".to_string()),
+                collision: CollisionPolicy::Overwrite,
+            };
+            let caller = Self::ui_caller();
+            let req_id = format!("pool-hf-{}", Uuid::new_v4());
+            let resp = self.coordinator.add_task(
+                &caller,
+                &req_id,
+                &format!("pool-hf:{}", req_id),
+                &source,
+                output,
+                None,
+                self.network_mode.clone(),
+                None,
+            );
+            if let Some(err) = resp.error {
+                return Err(format!("{:?}: {}", err.code, err.message));
+            }
+            let tid = resp.task_id.unwrap_or_default();
+            let rev = self.coordinator.tasks.get(&tid).map(|t| t.revision).unwrap_or(1);
+            let ctrl = self.coordinator.control_task(
+                &caller,
+                &format!("pool-start-{}", Uuid::new_v4()),
+                &tid,
+                rev,
+                ControlOp::Resume,
+                now_epoch_ms(),
+            );
+            if let Some(err) = ctrl.error {
+                return Err(format!("{:?}: {}", err.code, err.message));
+            }
+            self.queue_running = true;
+            self.start_task_worker(&tid);
+            self.persist_task_upsert(&tid);
+            return Ok(tid);
+        }
+
+        let parsed = url::Url::parse(&raw_url)
+            .map_err(|_| format!("无效的下载链接: {}", raw_url))?;
+        let identity = extract_youtube_identity(&raw_url);
+        let douyin_id = extract_douyin_video_id(&raw_url);
+        let has_explicit_quality =
+            entry.max_height.is_some() || entry.format_id.is_some() || entry.audio_only;
+        let prelim = select_download_engine(&raw_url, None, DownloadEngineMode::Auto);
+        let media_intent = if identity.is_some() || has_explicit_quality || prelim == "ytdlp" {
+            Some(build_media_intent_from_selection(
+                entry.max_height,
+                entry.format_id.as_deref(),
+                entry.audio_only,
+            ))
+        } else {
+            None
+        };
+        let routed_engine =
+            select_download_engine(&raw_url, media_intent.as_ref(), DownloadEngineMode::Auto);
+        let is_media_site = identity.is_some() || douyin_id.is_some() || routed_engine == "ytdlp";
+        let file_name = entry
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if parsed.scheme().eq_ignore_ascii_case("magnet") {
+                    return "magnet_download.torrent".to_string();
+                }
+                if let Some((_, media_id)) = &identity {
+                    return format!("youtube_{}.mp4", safe_file_stem(media_id));
+                }
+                if let Some(dy_id) = &douyin_id {
+                    return format!("douyin_{}.mp4", safe_file_stem(dy_id));
+                }
+                let last_segment = parsed
+                    .path_segments()
+                    .and_then(|s| s.last().map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "download.bin".to_string());
+                let stem = safe_file_stem(&last_segment);
+                if stem.contains('.') {
+                    stem
+                } else if is_media_site {
+                    format!("{}.mp4", stem)
+                } else {
+                    format!("{}.bin", stem)
+                }
+            });
+        sanitize_file_name(&file_name).map_err(|e| format!("{:?}: {}", e.code, e.message))?;
+
+        let source = if routed_engine == "bittorrent" {
+            SourceSpec::BitTorrent {
+                source: raw_url.clone(),
+                seed_ratio_limit: Some(0.0),
+                max_upload_bps: Some(0),
+            }
+        } else if matches!(routed_engine, "native_http" | "native_ftp") {
+            SourceSpec::DirectHttp {
+                url: raw_url.clone(),
+                page_url: None,
+                method: "GET".to_string(),
+                replayability: Replayability::KnownReplayable,
+                replayability_evidence_ref: Some("download_pool".to_string()),
+            }
+        } else {
+            SourceSpec::PageUrl {
+                url: raw_url.clone(),
+                page_url: Some(raw_url.clone()),
+                platform_media_id: identity.map(|(_, id)| id),
+            }
+        };
+        let dir_ref = entry
+            .out_dir
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(self.effective_download_dir()));
+        let output = OutputPolicy {
+            directory_policy: DirectoryPolicy::UserSelected,
+            file_name_hint: file_name.clone(),
+            directory_ref: dir_ref,
+            queue_id: Some("pool".to_string()),
+            collision: CollisionPolicy::Rename,
+        };
+        let caller = Self::ui_caller();
+        let req_id = format!("pool-add-{}", Uuid::new_v4());
+        let resp = self.coordinator.add_task(
+            &caller,
+            &req_id,
+            &format!("pool-add:{}", req_id),
+            &source,
+            output,
+            None,
+            self.network_mode.clone(),
+            media_intent,
+        );
+        if let Some(err) = resp.error {
+            return Err(format!("{:?}: {}", err.code, err.message));
+        }
+        let tid = resp.task_id.unwrap_or_default();
+        if let Some(rec) = self.coordinator.tasks.get_mut(&tid) {
+            rec.referer = entry.referer.clone();
+            rec.category = entry
+                .category
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    infer_category_with_rules(
+                        &file_name,
+                        is_media_site && !entry.audio_only,
+                        &self.category_rules,
+                    )
+                });
+        }
+        let rev = self.coordinator.tasks.get(&tid).map(|t| t.revision).unwrap_or(1);
+        let ctrl = self.coordinator.control_task(
+            &caller,
+            &format!("pool-start-{}", Uuid::new_v4()),
+            &tid,
+            rev,
+            ControlOp::Resume,
+            now_epoch_ms(),
+        );
+        if let Some(err) = ctrl.error {
+            return Err(format!("{:?}: {}", err.code, err.message));
+        }
+        self.queue_running = true;
+        self.start_task_worker(&tid);
+        self.persist_task_upsert(&tid);
+        Ok(tid)
+    }
+
+    pub fn dispatch_pool_entries(&mut self, max_count: usize, force: bool) -> Vec<(String, String)> {
+        let mut dispatched = Vec::new();
+        let paths = self.pool_paths();
+        let urls = read_pending_urls(&paths.pool_file);
+        if urls.is_empty() {
+            self.pool_cached_pending_count = 0;
+            return dispatched;
+        }
+        let mut meta = load_pool_meta(&paths.meta_file);
+        let mut meta_dirty = false;
+        let mut active_count = 0usize;
+
+        for u in &urls {
+            let Some(em) = meta.entries.get_mut(u) else {
+                continue;
+            };
+            let Some(tid) = em.active_task_id.clone() else {
+                continue;
+            };
+            match self.coordinator.tasks.get(&tid).map(|t| t.state) {
+                Some(TaskState::Completed) => {
+                    let _ = remove_url_from_pool(&paths.pool_file, &paths.meta_file, u);
+                    meta = load_pool_meta(&paths.meta_file);
+                    meta_dirty = false;
+                }
+                Some(
+                    TaskState::Queued
+                    | TaskState::Resolving
+                    | TaskState::Running
+                    | TaskState::Finishing
+                    | TaskState::Pausing
+                    | TaskState::Cancelling,
+                ) => {
+                    active_count += 1;
+                }
+                _ => {
+                    em.active_task_id = None;
+                    meta_dirty = true;
+                }
+            }
+        }
+        if meta_dirty {
+            let _ = save_pool_meta(&paths.meta_file, &meta);
+        }
+
+        let urls = read_pending_urls(&paths.pool_file);
+        if urls.is_empty() {
+            self.refresh_pool_status_cache();
+            return dispatched;
+        }
+
+        let cfg = self.download_pool_config.clone();
+        if !force {
+            if !cfg.enabled {
+                return dispatched;
+            }
+            if !is_within_window(&cfg, current_local_minutes()) {
+                return dispatched;
+            }
+            if cooldown_remaining_secs(&cfg, &meta, now_epoch_ms()) > 0 {
+                return dispatched;
+            }
+            if active_count >= cfg.max_active.max(1) as usize {
+                return dispatched;
+            }
+        }
+
+        let budget = if force {
+            max_count.max(1)
+        } else {
+            max_count.min((cfg.max_active.max(1) as usize).saturating_sub(active_count))
+        };
+        if budget == 0 {
+            return dispatched;
+        }
+
+        for u in urls {
+            if dispatched.len() >= budget {
+                break;
+            }
+            let entry = meta.entries.get(&u).cloned().unwrap_or_else(|| PoolEntryMeta {
+                url: u.clone(),
+                source: "file".to_string(),
+                added_at_utc: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            });
+            if let Some(ref tid) = entry.active_task_id {
+                if self.coordinator.tasks.get(tid).is_some_and(|t| {
+                    matches!(
+                        t.state,
+                        TaskState::Queued
+                            | TaskState::Resolving
+                            | TaskState::Running
+                            | TaskState::Finishing
+                            | TaskState::Pausing
+                            | TaskState::Cancelling
+                    )
+                }) {
+                    continue;
+                }
+            }
+            match self.start_task_from_pool_entry(&entry) {
+                Ok(tid) => {
+                    let mut updated = entry.clone();
+                    updated.active_task_id = Some(tid.clone());
+                    meta.entries.insert(u.clone(), updated);
+                    meta.last_dispatch_epoch_ms = now_epoch_ms();
+                    let _ = save_pool_meta(&paths.meta_file, &meta);
+                    self.push_log(
+                        LogLevel::Info,
+                        &tid,
+                        format!(
+                            "缓冲下载池已放行任务: {}（间隔 {} 秒，完成后自动移除链接）",
+                            LogRedactor::redact_url(&u),
+                            cfg.interval_seconds
+                        ),
+                    );
+                    dispatched.push((u, tid));
+                }
+                Err(err) => {
+                    let mut updated = entry.clone();
+                    updated.retry_count = updated.retry_count.saturating_add(1);
+                    updated.last_error = Some(err.clone());
+                    updated.active_task_id = None;
+                    if updated.retry_count >= cfg.max_retries.max(1) {
+                        meta.entries.remove(&u);
+                        meta.failed.push(PoolFailedEntry {
+                            url: u.clone(),
+                            failed_at_utc: chrono::Utc::now().to_rfc3339(),
+                            retry_count: updated.retry_count,
+                            last_error: err.clone(),
+                        });
+                        let _ = record_failed_to_file(&paths.failed_file, &u, updated.retry_count, &err);
+                        let _ = save_pool_meta(&paths.meta_file, &meta);
+                        let _ = remove_url_from_pool(&paths.pool_file, &paths.meta_file, &u);
+                    } else {
+                        meta.entries.insert(u.clone(), updated);
+                        meta.last_dispatch_epoch_ms = now_epoch_ms();
+                        let _ = save_pool_meta(&paths.meta_file, &meta);
+                    }
+                    self.push_log(LogLevel::Error, "pool", format!("缓冲池放行失败: {}", err));
+                }
+            }
+        }
+        self.refresh_pool_status_cache();
+        dispatched
+    }
+
+    pub fn tick_download_pool(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.pool_last_tick_at
+            && now.duration_since(prev) < Duration::from_secs(1)
+        {
+            return;
+        }
+        self.pool_last_tick_at = Some(now);
+        if !self.download_pool_config.enabled {
+            return;
+        }
+        let _ = self.dispatch_pool_entries(1, false);
+    }
+
+    pub fn next_download_pool_wakeup(&self) -> Option<Duration> {
+        if !self.download_pool_config.enabled {
+            return None;
+        }
+        let paths = self.pool_paths();
+        if !paths.pool_file.exists() {
+            return Some(Duration::from_secs(10));
+        }
+        let urls = read_pending_urls(&paths.pool_file);
+        if urls.is_empty() {
+            return Some(Duration::from_secs(10));
+        }
+        if !is_within_window(&self.download_pool_config, current_local_minutes()) {
+            return Some(Duration::from_secs(30));
+        }
+        let meta = load_pool_meta(&paths.meta_file);
+        let rem = cooldown_remaining_secs(&self.download_pool_config, &meta, now_epoch_ms());
+        if rem > 0 {
+            Some(Duration::from_secs(rem.clamp(1, 30)))
+        } else {
+            Some(Duration::from_secs(1))
+        }
+    }
+
+    fn find_pool_url_for_task(&self, task_id: &str) -> Option<(PoolPaths, crate::pool::PoolMetaFile, String)> {
+        let paths = self.pool_paths();
+        if !paths.meta_file.exists() {
+            return None;
+        }
+        let meta = load_pool_meta(&paths.meta_file);
+        let url = meta
+            .entries
+            .iter()
+            .find(|(_, em)| em.active_task_id.as_deref() == Some(task_id))
+            .map(|(u, _)| u.clone())?;
+        Some((paths, meta, url))
+    }
+
+    pub fn on_pool_task_completed(&mut self, task_id: &str) {
+        let Some((paths, mut meta, url)) = self.find_pool_url_for_task(task_id) else {
+            return;
+        };
+        meta.last_completed_epoch_ms = now_epoch_ms();
+        let _ = save_pool_meta(&paths.meta_file, &meta);
+        if let Err(err) = remove_url_from_pool(&paths.pool_file, &paths.meta_file, &url) {
+            self.push_log(
+                LogLevel::Error,
+                task_id,
+                format!("下载已完成，但自动清理缓冲池链接失败: {}", err),
+            );
+        } else {
+            self.push_log(
+                LogLevel::Info,
+                task_id,
+                format!(
+                    "缓冲池链接已完成并自动清理: {}",
+                    LogRedactor::redact_url(&url)
+                ),
+            );
+        }
+        self.refresh_pool_status_cache();
+    }
+
+    pub fn on_pool_task_cancelled(&mut self, task_id: &str) {
+        let Some((paths, mut meta, url)) = self.find_pool_url_for_task(task_id) else {
+            return;
+        };
+        if let Some(em) = meta.entries.get_mut(&url) {
+            em.active_task_id = None;
+            let _ = save_pool_meta(&paths.meta_file, &meta);
+        }
+        self.refresh_pool_status_cache();
+    }
+
+    pub fn on_pool_task_failed(&mut self, task_id: &str, reason: &str) {
+        let Some((paths, mut meta, url)) = self.find_pool_url_for_task(task_id) else {
+            return;
+        };
+        meta.last_completed_epoch_ms = now_epoch_ms();
+        let max_retries = self.download_pool_config.max_retries.max(1);
+        let mut moved_to_failed = false;
+        let mut retries = 0u8;
+        if let Some(em) = meta.entries.get_mut(&url) {
+            em.active_task_id = None;
+            em.retry_count = em.retry_count.saturating_add(1);
+            em.last_error = Some(reason.to_string());
+            retries = em.retry_count;
+            if em.retry_count >= max_retries {
+                moved_to_failed = true;
+            }
+        }
+        if moved_to_failed {
+            meta.entries.remove(&url);
+            meta.failed.push(PoolFailedEntry {
+                url: url.clone(),
+                failed_at_utc: chrono::Utc::now().to_rfc3339(),
+                retry_count: retries,
+                last_error: reason.to_string(),
+            });
+            let _ = save_pool_meta(&paths.meta_file, &meta);
+            let _ = record_failed_to_file(&paths.failed_file, &url, retries, reason);
+            let _ = remove_url_from_pool(&paths.pool_file, &paths.meta_file, &url);
+            self.push_log(
+                LogLevel::Error,
+                task_id,
+                format!("缓冲池链接已达重试上限 ({})，移入 failed_urls.txt", max_retries),
+            );
+        } else {
+            let _ = save_pool_meta(&paths.meta_file, &meta);
+        }
+        self.refresh_pool_status_cache();
+    }
+
     pub fn apply_completion_action_draft(&mut self) {
         self.completion_action.notify_desktop = self.options_notify_desktop;
         self.completion_action.open_folder_on_complete = self.options_open_folder_on_complete;
@@ -3119,6 +3902,13 @@ impl RustCatchDesktopApp {
             AppAction::OpenBrowserIntegration => {
                 self.open_dialog = Some(UiDialog::BrowserIntegration);
                 self.status_message = "已打开“浏览器集成”向导窗口".to_string();
+            }
+            AppAction::OpenDownloadPool => {
+                self.sync_pool_draft_from_config();
+                self.refresh_pool_status_cache();
+                self.pool_status_notice = None;
+                self.open_dialog = Some(UiDialog::DownloadPool);
+                self.status_message = "已打开“缓冲下载池”窗口".to_string();
             }
             AppAction::OpenLanDrop => {
                 self.lan_drop_copy_notice = None;

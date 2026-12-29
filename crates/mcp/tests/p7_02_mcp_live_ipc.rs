@@ -128,7 +128,8 @@ fn mcp_jsonrpc_live_daemon_e2e_download_diagnostics_and_delete_guard() {
                     "arguments": {
                         "url": url,
                         "file_name_hint": "mcp_demo.bin",
-                        "out_dir": out_dir.to_string_lossy().to_string()
+                        "out_dir": out_dir.to_string_lossy().to_string(),
+                        "immediate": true
                     }
                 }
             }),
@@ -199,6 +200,76 @@ fn mcp_jsonrpc_live_daemon_e2e_download_diagnostics_and_delete_guard() {
         .expect("delete guard");
     assert_eq!(del_resp["result"]["isError"], true);
     assert!(del_resp.to_string().contains("PermissionDenied"));
+
+    // 8. Default MCP downloads_add (without `immediate`) routes into the buffer pool automatically.
+    let pool_url = format!("{}/mcp_pooled.bin", base_url);
+    let pooled_add = mcp
+        .handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "downloads_add",
+                    "arguments": {
+                        "url": pool_url,
+                        "file_name_hint": "mcp_pooled.bin",
+                        "out_dir": out_dir.to_string_lossy().to_string()
+                    }
+                }
+            }),
+            &mut backend,
+            0,
+        )
+        .expect("pooled downloads_add");
+    assert_eq!(pooled_add["result"]["isError"], false, "pooled add failed: {}", pooled_add);
+    assert_eq!(pooled_add["result"]["structuredContent"]["pooled"], true);
+
+    let pool_list = mcp
+        .handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "pool_list", "arguments": {} }
+            }),
+            &mut backend,
+            0,
+        )
+        .expect("pool_list");
+    assert_eq!(pool_list["result"]["structuredContent"]["pending_count"], 1);
+    let pool_file = pool_list["result"]["structuredContent"]["pool_file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(std::fs::read_to_string(&pool_file).unwrap().contains(&pool_url));
+
+    // Trigger pooled download and verify completion cleans pending_urls.txt.
+    let trig = mcp
+        .handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "pool_trigger", "arguments": { "max_count": 1 } }
+            }),
+            &mut backend,
+            0,
+        )
+        .expect("pool_trigger");
+    assert_eq!(trig["result"]["isError"], false, "pool_trigger failed: {}", trig);
+    let pool_deadline = Instant::now() + Duration::from_secs(10);
+    let mut pool_drained = false;
+    while Instant::now() < pool_deadline {
+        let content = std::fs::read_to_string(&pool_file).unwrap_or_default();
+        if !content.contains(&pool_url) {
+            pool_drained = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(pool_drained, "completed pooled URL must be purged from pending_urls.txt");
+    assert_eq!(std::fs::read(out_dir.join("mcp_pooled.bin")).unwrap(), payload);
 
     // Cleanly stop daemon
     let _ = ControlIpcClient::send_request(&data_dir, "daemon.stop", json!({}), 2000);

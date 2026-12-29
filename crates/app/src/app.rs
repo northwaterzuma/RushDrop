@@ -63,8 +63,11 @@ impl eframe::App for RustCatchDesktopApp {
         let pal = crate::theme::palette(ctx.style().visuals.dark_mode);
         let mut action: Option<AppAction> = None;
         let _ = self.tick_shutdown_countdown();
+        self.tick_download_pool();
         if self.shutdown_countdown.active {
             ctx.request_repaint_after(Duration::from_secs(1));
+        } else if let Some(wake) = self.next_download_pool_wakeup() {
+            ctx.request_repaint_after(wake.min(Duration::from_secs(5)));
         }
 
         egui::TopBottomPanel::top("idm_menu_bar")
@@ -161,6 +164,10 @@ impl eframe::App for RustCatchDesktopApp {
                             ui.separator();
                             if ui.button("计划任务 / 队列").clicked() {
                                 action = Some(AppAction::OpenScheduler);
+                                ui.close_menu();
+                            }
+                            if ui.button("缓冲下载池").clicked() {
+                                action = Some(AppAction::OpenDownloadPool);
                                 ui.close_menu();
                             }
                         });
@@ -316,6 +323,14 @@ impl eframe::App for RustCatchDesktopApp {
                         .clicked()
                     {
                         action = Some(AppAction::OpenScheduler);
+                    }
+                    let pool_btn_label = if self.pool_cached_pending_count > 0 {
+                        format!("缓冲池({})", self.pool_cached_pending_count)
+                    } else {
+                        "缓冲池".to_string()
+                    };
+                    if ui.button(pool_btn_label).clicked() {
+                        action = Some(AppAction::OpenDownloadPool);
                     }
                     if ui
                         .add_enabled(states.can_start_queue, egui::Button::new("开始队列"))
@@ -1866,6 +1881,311 @@ impl RustCatchDesktopApp {
                 }
                 if do_uninstall {
                     self.uninstall_browser_bridge_from_ui();
+                }
+                if close {
+                    keep_open = false;
+                }
+            }
+            UiDialog::DownloadPool => {
+                let paths = self.pool_paths();
+                if self.pool_cached_status.is_none() {
+                    self.refresh_pool_status_cache();
+                }
+                let status = self
+                    .pool_cached_status
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let cooldown_secs = status
+                    .get("cooldown_remaining_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let in_window = status
+                    .get("in_window")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let active_count = status
+                    .get("active_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let pending_items: Vec<serde_json::Value> = status
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let failed_items: Vec<serde_json::Value> = status
+                    .get("failed")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut input_text = self.pool_input_text.clone();
+                let mut enabled = self.download_pool_config.enabled;
+                let mut ai_auto_pool = self.download_pool_config.ai_auto_pool;
+                let mut interval_val = self.pool_interval_value.clone();
+                let mut interval_unit = self.pool_interval_unit;
+                let mut max_active_in = self.pool_max_active_input.clone();
+                let mut window_enabled = self.download_pool_config.window_enabled;
+                let mut window_start = self.pool_window_start_input.clone();
+                let mut window_end = self.pool_window_end_input.clone();
+                let mut max_retries_in = self.pool_max_retries_input.clone();
+                let mut file_override = self.pool_file_override_input.clone();
+                let notice = self.pool_status_notice.clone();
+
+                let mut do_add = false;
+                let mut do_clear_input = false;
+                let mut do_open_dir = false;
+                let mut do_refresh = false;
+                let mut do_save_cfg = false;
+                let mut do_trigger_one = false;
+                let mut do_clear_pool = false;
+                let mut do_requeue_failed = false;
+                let mut remove_url: Option<String> = None;
+                let mut close = false;
+
+                egui::Window::new("缓冲下载池 (Download Buffer Pool)")
+                    .open(&mut keep_open)
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 36.0))
+                    .default_width(680.0)
+                    .max_height((ctx.screen_rect().height() - 72.0).max(360.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("池文件: {}", paths.pool_file.display()));
+                            if ui.button("打开目录").clicked() {
+                                do_open_dir = true;
+                            }
+                            if ui.button("刷新").clicked() {
+                                do_refresh = true;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let state_text = if !enabled {
+                                "定时自动下载: 已停用"
+                            } else if window_enabled && !in_window {
+                                "状态: 等待每日时段窗口"
+                            } else if cooldown_secs > 0 {
+                                "状态: 冷却防阻塞中"
+                            } else {
+                                "状态: 就绪"
+                            };
+                            ui.label(format!(
+                                "{} | 待下 {} 条 | 进行中 {} 条 | 失败 {} 条{}",
+                                state_text,
+                                pending_items.len(),
+                                active_count,
+                                failed_items.len(),
+                                if cooldown_secs > 0 {
+                                    format!(" | 冷却剩余 {} 秒", cooldown_secs)
+                                } else {
+                                    String::new()
+                                }
+                            ));
+                        });
+                        ui.separator();
+
+                        ui.label("批量添加待下载链接（每行一条 URL，支持 http/https/ftp/magnet/hf://，# 开头为注释）:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut input_text)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("https://example.com/file1.zip\nhttps://example.com/video2.mp4"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("加入缓冲池").clicked() {
+                                do_add = true;
+                            }
+                            if ui.button("清空输入框").clicked() {
+                                do_clear_input = true;
+                            }
+                            if ui.button("立即放行下一条").clicked() {
+                                do_trigger_one = true;
+                            }
+                            if ui.button("清空缓冲池").clicked() {
+                                do_clear_pool = true;
+                            }
+                        });
+                        ui.separator();
+
+                        egui::CollapsingHeader::new("定时与防阻塞间隔设置")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut enabled, "启用定时自动下载");
+                                    ui.checkbox(&mut ai_auto_pool, "AI (MCP) 调用自动入池");
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("下载间隔:");
+                                    ui.add(egui::TextEdit::singleline(&mut interval_val).desired_width(64.0));
+                                    egui::ComboBox::from_id_salt("pool_interval_unit")
+                                        .selected_text(match interval_unit {
+                                            1 => "分钟",
+                                            2 => "小时",
+                                            _ => "秒",
+                                        })
+                                        .width(68.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut interval_unit, 0, "秒");
+                                            ui.selectable_value(&mut interval_unit, 1, "分钟");
+                                            ui.selectable_value(&mut interval_unit, 2, "小时");
+                                        });
+                                    ui.label("最大并行:");
+                                    ui.add(egui::TextEdit::singleline(&mut max_active_in).desired_width(40.0));
+                                    ui.label("失败重试上限:");
+                                    ui.add(egui::TextEdit::singleline(&mut max_retries_in).desired_width(40.0));
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut window_enabled, "仅在每日时段运行");
+                                    ui.label("开始:");
+                                    ui.add(egui::TextEdit::singleline(&mut window_start).desired_width(58.0));
+                                    ui.label("结束:");
+                                    ui.add(egui::TextEdit::singleline(&mut window_end).desired_width(58.0));
+                                    ui.label("(HH:MM，支持跨午夜)");
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("自定义池文件:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut file_override)
+                                            .desired_width(360.0)
+                                            .hint_text("留空使用默认 data/pool/pending_urls.txt"),
+                                    );
+                                    if ui.button("保存配置").clicked() {
+                                        do_save_cfg = true;
+                                    }
+                                });
+                            });
+                        ui.separator();
+
+                        ui.label(format!("待下载列表（{} 条，完成后自动从文件清除）:", pending_items.len()));
+                        egui::ScrollArea::vertical()
+                            .id_salt("pool_pending_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                if pending_items.is_empty() {
+                                    ui.label("缓冲池当前为空。可在上方粘贴链接、直接编辑 pending_urls.txt，或由 AI 调用自动写入。");
+                                } else {
+                                    for item in &pending_items {
+                                        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                        let state = item.get("pool_state").and_then(|v| v.as_str()).unwrap_or("waiting");
+                                        let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("file");
+                                        let badge = match state {
+                                            "downloading" => "[下载中]",
+                                            "cooldown" => "[冷却中]",
+                                            "waiting_window" => "[待时段]",
+                                            _ => "[等待]",
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(badge);
+                                            ui.label(format!("[{}]", src));
+                                            ui.add(
+                                                egui::Label::new(crate::site_log::LogRedactor::redact_url(url))
+                                                    .truncate(),
+                                            );
+                                            if ui.small_button("移除").clicked() {
+                                                remove_url = Some(url.to_string());
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+
+                        if !failed_items.is_empty() {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(190, 40, 40),
+                                    format!("已移出失败记录 ({} 条，已存 failed_urls.txt)", failed_items.len()),
+                                );
+                                if ui.button("全部重投回池").clicked() {
+                                    do_requeue_failed = true;
+                                }
+                            });
+                        }
+
+                        if let Some(msg) = &notice {
+                            ui.separator();
+                            ui.colored_label(egui::Color32::from_rgb(35, 110, 180), msg);
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+
+                self.pool_input_text = input_text;
+                self.download_pool_config.enabled = enabled;
+                self.download_pool_config.ai_auto_pool = ai_auto_pool;
+                self.pool_interval_value = interval_val;
+                self.pool_interval_unit = interval_unit;
+                self.pool_max_active_input = max_active_in;
+                self.download_pool_config.window_enabled = window_enabled;
+                self.pool_window_start_input = window_start;
+                self.pool_window_end_input = window_end;
+                self.pool_max_retries_input = max_retries_in;
+                self.pool_file_override_input = file_override;
+
+                if do_open_dir {
+                    self.open_pool_directory();
+                }
+                if do_refresh {
+                    self.refresh_pool_status_cache();
+                    self.pool_status_notice = Some("已从磁盘重新读取缓冲池状态".to_string());
+                }
+                if do_clear_input {
+                    self.pool_input_text.clear();
+                }
+                if do_add {
+                    let raw = self.pool_input_text.clone();
+                    match self.pool_add_bulk_text(&raw, "manual") {
+                        Ok(res) => {
+                            self.pool_input_text.clear();
+                            self.pool_status_notice = Some(format!(
+                                "已加入 {} 条（跳过重复 {} 条，无效 {} 条，当前共 {} 条）",
+                                res.added_count, res.skipped_duplicates, res.invalid_count, res.pool_size
+                            ));
+                        }
+                        Err(e) => {
+                            self.pool_status_notice = Some(format!("加入失败: {}", e));
+                        }
+                    }
+                }
+                if do_save_cfg {
+                    if let Err(e) = self.apply_pool_config_draft() {
+                        self.pool_status_notice = Some(format!("配置无效: {}", e));
+                    }
+                }
+                if do_trigger_one {
+                    let dispatched = self.dispatch_pool_entries(1, true);
+                    self.pool_status_notice = Some(if dispatched.is_empty() {
+                        "当前没有可立即放行的待下载链接".to_string()
+                    } else {
+                        format!("已放行 1 条任务: {}", dispatched[0].1)
+                    });
+                }
+                if do_clear_pool {
+                    if let Err(e) = self.pool_clear(false) {
+                        self.pool_status_notice = Some(format!("清空失败: {}", e));
+                    } else {
+                        self.pool_status_notice = Some("已清空 pending_urls.txt 中的待下载链接".to_string());
+                    }
+                }
+                if do_requeue_failed {
+                    match self.pool_requeue_failed() {
+                        Ok(res) => {
+                            self.pool_status_notice = Some(format!("已重投 {} 条失败链接回缓冲池", res.added_count));
+                        }
+                        Err(e) => {
+                            self.pool_status_notice = Some(format!("重投失败: {}", e));
+                        }
+                    }
+                }
+                if let Some(u) = remove_url {
+                    if let Err(e) = self.pool_remove_url(&u) {
+                        self.pool_status_notice = Some(format!("移除失败: {}", e));
+                    } else {
+                        self.pool_status_notice = Some("已从缓冲池移除该链接".to_string());
+                    }
                 }
                 if close {
                     keep_open = false;

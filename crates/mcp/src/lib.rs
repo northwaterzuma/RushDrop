@@ -85,7 +85,7 @@ impl McpServer {
             }),
             serde_json::json!({
                 "name": "downloads_add",
-                "description": "Enqueue and start an HTTP/HTTPS/FTP/FTPS, media page, magnet, or Hugging Face download task.",
+                "description": "Enqueue a download task. When RushDrop's buffer pool `ai_auto_pool` is enabled (default), links are automatically queued into the buffer pool (`pending_urls.txt`) for spaced/scheduled execution; pass `immediate: true` to bypass the pool and start immediately.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["url"],
@@ -104,7 +104,9 @@ impl McpServer {
                         "source_kind": { "type": "string" },
                         "repo_type": { "type": "string", "enum": ["model", "dataset", "space"] },
                         "revision": { "type": "string" },
-                        "endpoint": { "type": "string" }
+                        "endpoint": { "type": "string" },
+                        "immediate": { "type": "boolean", "description": "Set true to bypass download buffer pool and start immediately." },
+                        "to_pool": { "type": "boolean", "description": "Force routing into the download buffer pool." }
                     }
                 }
             }),
@@ -198,6 +200,76 @@ impl McpServer {
                     "required": ["global_rate_limit_bps"],
                     "properties": {
                         "global_rate_limit_bps": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "pool_add",
+                "description": "Add one or more URLs into RushDrop's plain-text download buffer pool (`pending_urls.txt`). Completed links are automatically removed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "urls": { "type": "array", "items": { "type": "string" } },
+                        "text": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "out_dir": { "type": "string" },
+                        "category": { "type": "string" },
+                        "referer": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "pool_list",
+                "description": "Inspect RushDrop download buffer pool file path, pending/failed items, cooldown remaining, and schedule config.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            serde_json::json!({
+                "name": "pool_remove",
+                "description": "Remove a single URL from the download buffer pool file.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "pool_clear",
+                "description": "Clear pending URLs in the download buffer pool file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "include_failed": { "type": "boolean" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "pool_configure",
+                "description": "Update download buffer pool schedule, interval cooldown, concurrency cap, daily time window, and AI auto-pool settings.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "ai_auto_pool": { "type": "boolean" },
+                        "interval_seconds": { "type": "integer", "minimum": 0 },
+                        "max_active": { "type": "integer", "minimum": 1, "maximum": 8 },
+                        "window_enabled": { "type": "boolean" },
+                        "window_start": { "type": "string" },
+                        "window_end": { "type": "string" },
+                        "max_retries": { "type": "integer", "minimum": 1, "maximum": 20 },
+                        "pool_file": { "type": "string" }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "pool_trigger",
+                "description": "Immediately dispatch the next pending item(s) from the download buffer pool, bypassing cooldown/window.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_count": { "type": "integer", "minimum": 1, "maximum": 8 }
                     }
                 }
             }),
@@ -359,6 +431,19 @@ impl McpServer {
                 self.require_scope(CapabilityScope::ManageLimits)?;
                 Ok(serde_json::json!({ "status": "updated" }))
             }
+            "pool_list" => {
+                self.require_scope(CapabilityScope::Read)?;
+                Ok(serde_json::json!({ "pending_count": 0, "items": [], "failed": [] }))
+            }
+            "pool_add" | "pool_remove" | "pool_clear" | "pool_configure" | "pool_trigger" => {
+                self.require_scope(CapabilityScope::ManageQueue)?;
+                Err(ErrorDetail {
+                    code: ErrorCode::ToolUnavailable,
+                    message: "Download buffer pool requires live RushDrop daemon backend".to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                })
+            }
             _ => Err(ErrorDetail {
                 code: ErrorCode::PermissionDenied,
                 message: format!(
@@ -474,6 +559,9 @@ impl McpServer {
                             "out_dir": args.get("out_dir"),
                             "connections": args.get("connections"),
                             "start_now": args.get("start_now").and_then(|v| v.as_bool()).unwrap_or(true),
+                            "caller_origin": "mcp",
+                            "immediate": args.get("immediate").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "to_pool": args.get("to_pool").and_then(|v| v.as_bool()).unwrap_or(false),
                         }),
                         15_000,
                     )
@@ -493,6 +581,9 @@ impl McpServer {
                             "referer": args.get("referer"),
                             "idempotency_key": args.get("idempotency_key"),
                             "start_now": args.get("start_now").and_then(|v| v.as_bool()).unwrap_or(true),
+                            "caller_origin": "mcp",
+                            "immediate": args.get("immediate").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "to_pool": args.get("to_pool").and_then(|v| v.as_bool()).unwrap_or(false),
                         }),
                         10_000,
                     )
@@ -604,6 +695,34 @@ impl McpServer {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 call_ipc("limit.set", serde_json::json!({ "global_bps": bps }), 5_000)
+            }
+            "pool_add" => {
+                self.require_scope(CapabilityScope::Add)?;
+                let mut payload = args.clone();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("source".to_string(), serde_json::json!("mcp"));
+                }
+                call_ipc("pool.add", payload, 5_000)
+            }
+            "pool_list" => {
+                self.require_scope(CapabilityScope::Read)?;
+                call_ipc("pool.list", serde_json::json!({}), 5_000)
+            }
+            "pool_remove" => {
+                self.require_scope(CapabilityScope::Control)?;
+                call_ipc("pool.remove", args.clone(), 5_000)
+            }
+            "pool_clear" => {
+                self.require_scope(CapabilityScope::ManageQueue)?;
+                call_ipc("pool.clear", args.clone(), 5_000)
+            }
+            "pool_configure" => {
+                self.require_scope(CapabilityScope::ManageQueue)?;
+                call_ipc("pool.config", args.clone(), 5_000)
+            }
+            "pool_trigger" => {
+                self.require_scope(CapabilityScope::ManageQueue)?;
+                call_ipc("pool.trigger", args.clone(), 10_000)
             }
             _ => Err(ErrorDetail {
                 code: ErrorCode::PermissionDenied,

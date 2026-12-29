@@ -869,6 +869,49 @@ impl RustCatchDesktopApp {
                     true,
                 )
             }
+            "pool.add" => (self.ipc_pool_add(args), false),
+            "pool.list" => (IpcResponse::ok(self.pool_list_status()), false),
+            "pool.remove" => (self.ipc_pool_remove(args), false),
+            "pool.clear" => {
+                let include_failed = args
+                    .get("include_failed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match self.pool_clear(include_failed) {
+                    Ok(()) => (IpcResponse::ok(self.pool_list_status()), false),
+                    Err(e) => (IpcResponse::err(10, ErrorCode::InternalError, e), false),
+                }
+            }
+            "pool.config" => (self.ipc_pool_config(args), false),
+            "pool.trigger" => {
+                let max_count = args
+                    .get("max_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 8) as usize;
+                let dispatched = self.dispatch_pool_entries(max_count, true);
+                let list: Vec<serde_json::Value> = dispatched
+                    .into_iter()
+                    .map(|(url, task_id)| serde_json::json!({ "url": url, "task_id": task_id }))
+                    .collect();
+                (
+                    IpcResponse::ok(serde_json::json!({
+                        "dispatched": list,
+                        "status": self.pool_list_status(),
+                    })),
+                    false,
+                )
+            }
+            "pool.requeue_failed" => match self.pool_requeue_failed() {
+                Ok(res) => (
+                    IpcResponse::ok(serde_json::json!({
+                        "result": res,
+                        "status": self.pool_list_status(),
+                    })),
+                    false,
+                ),
+                Err(e) => (IpcResponse::err(10, ErrorCode::InternalError, e), false),
+            },
             other => (
                 IpcResponse::err(
                     2,
@@ -947,6 +990,53 @@ impl RustCatchDesktopApp {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let audio_url = parse_optional_http_url(args, "audio_url");
+        let to_pool = args.get("to_pool").and_then(|v| v.as_bool()).unwrap_or(false);
+        let immediate = args.get("immediate").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_mcp = args.get("caller_origin").and_then(|v| v.as_str()) == Some("mcp");
+        if to_pool || (is_mcp && self.download_pool_config.ai_auto_pool && !immediate) {
+            let entry = crate::pool::PoolEntryMeta {
+                url: raw_url.to_string(),
+                filename: args
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                out_dir: args
+                    .get("out_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                category: args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                referer: referer.clone(),
+                max_height,
+                format_id: format_id.clone(),
+                audio_only,
+                source: if is_mcp { "mcp".to_string() } else { "cli".to_string() },
+                added_at_utc: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            };
+            let paths = self.pool_paths();
+            return match self.pool_add_entries(vec![entry]) {
+                Ok(res) => IpcResponse::ok(serde_json::json!({
+                    "pooled": true,
+                    "pool_file": paths.pool_file.to_string_lossy(),
+                    "url": raw_url,
+                    "added_count": res.added_count,
+                    "skipped_duplicates": res.skipped_duplicates,
+                    "pool_size": res.pool_size,
+                    "interval_seconds": self.download_pool_config.interval_seconds,
+                    "schedule_enabled": self.download_pool_config.enabled,
+                })),
+                Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+            };
+        }
 
         let yt_identity = extract_youtube_identity(raw_url);
         let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
@@ -1704,6 +1794,38 @@ impl RustCatchDesktopApp {
             Ok(v) => v,
             Err(resp) => return resp,
         };
+        let to_pool = args.get("to_pool").and_then(|v| v.as_bool()).unwrap_or(false);
+        let immediate = args.get("immediate").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_mcp = args.get("caller_origin").and_then(|v| v.as_str()) == Some("mcp");
+        if to_pool || (is_mcp && self.download_pool_config.ai_auto_pool && !immediate) {
+            let hf_url = format!("hf://{}", target.repo_id);
+            let entry = crate::pool::PoolEntryMeta {
+                url: hf_url.clone(),
+                out_dir: args
+                    .get("out_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                source: if is_mcp { "mcp".to_string() } else { "cli".to_string() },
+                added_at_utc: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            };
+            let paths = self.pool_paths();
+            return match self.pool_add_entries(vec![entry]) {
+                Ok(res) => IpcResponse::ok(serde_json::json!({
+                    "pooled": true,
+                    "pool_file": paths.pool_file.to_string_lossy(),
+                    "url": hf_url,
+                    "added_count": res.added_count,
+                    "skipped_duplicates": res.skipped_duplicates,
+                    "pool_size": res.pool_size,
+                    "interval_seconds": self.download_pool_config.interval_seconds,
+                    "schedule_enabled": self.download_pool_config.enabled,
+                })),
+                Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+            };
+        }
         let caller = cli_caller();
         let req_id = format!("hf-add-{}", Uuid::new_v4());
         let idem_key = args
@@ -2706,6 +2828,157 @@ impl RustCatchDesktopApp {
         }))
     }
 
+    fn ipc_pool_add(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("cli");
+        let mut items = Vec::new();
+        let mut invalid_pre = 0usize;
+        if let Some(u) = args.get("url").and_then(|v| v.as_str()).map(str::trim)
+            && !u.is_empty()
+        {
+            items.push(crate::pool::PoolEntryMeta {
+                url: u.to_string(),
+                filename: args.get("filename").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                out_dir: args.get("out_dir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                category: args.get("category").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                referer: args.get("referer").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                max_height: args.get("max_height").and_then(|v| v.as_u64()).map(|h| h as u32),
+                format_id: args.get("format_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                audio_only: args.get("audio_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                source: source.to_string(),
+                added_at_utc: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            });
+        }
+        if let Some(arr) = args.get("urls").and_then(|v| v.as_array()) {
+            for val in arr {
+                if let Some(u) = val.as_str().map(str::trim)
+                    && !u.is_empty()
+                {
+                    items.push(crate::pool::PoolEntryMeta {
+                        url: u.to_string(),
+                        out_dir: args.get("out_dir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                        category: args.get("category").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                        source: source.to_string(),
+                        added_at_utc: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        if let Some(raw_text) = args.get("text").and_then(|v| v.as_str()) {
+            let (parsed, inv) = crate::pool::parse_bulk_pool_text(raw_text, source);
+            items.extend(parsed);
+            invalid_pre += inv;
+        }
+        if items.is_empty() {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Missing 'url', 'urls', or 'text' with valid download links",
+            );
+        }
+        match self.pool_add_entries(items) {
+            Ok(mut res) => {
+                res.invalid_count += invalid_pre;
+                let paths = self.pool_paths();
+                IpcResponse::ok(serde_json::json!({
+                    "pool_file": paths.pool_file.to_string_lossy(),
+                    "added_count": res.added_count,
+                    "skipped_duplicates": res.skipped_duplicates,
+                    "invalid_count": res.invalid_count,
+                    "pool_size": res.pool_size,
+                }))
+            }
+            Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+        }
+    }
+
+    fn ipc_pool_remove(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(url) = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        match self.pool_remove_url(url) {
+            Ok(removed) => IpcResponse::ok(serde_json::json!({
+                "removed": removed,
+                "url": url,
+                "status": self.pool_list_status(),
+            })),
+            Err(e) => IpcResponse::err(10, ErrorCode::InternalError, e),
+        }
+    }
+
+    fn ipc_pool_config(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let mut changed = false;
+        if let Some(v) = args.get("enabled").and_then(|v| v.as_bool()) {
+            self.download_pool_config.enabled = v;
+            changed = true;
+        }
+        if let Some(v) = args.get("ai_auto_pool").and_then(|v| v.as_bool()) {
+            self.download_pool_config.ai_auto_pool = v;
+            changed = true;
+        }
+        if let Some(v) = args.get("interval_seconds").and_then(|v| v.as_u64()) {
+            self.download_pool_config.interval_seconds = v;
+            changed = true;
+        }
+        if let Some(v) = args.get("max_active").and_then(|v| v.as_u64()) {
+            self.download_pool_config.max_active = (v as u8).clamp(1, 8);
+            changed = true;
+        }
+        if let Some(v) = args.get("window_enabled").and_then(|v| v.as_bool()) {
+            self.download_pool_config.window_enabled = v;
+            changed = true;
+        }
+        if let Some(s) = args.get("window_start").and_then(|v| v.as_str()).map(str::trim) {
+            if crate::pool::parse_hhmm_minutes(s).is_none() {
+                return IpcResponse::err(2, ErrorCode::InvalidRequest, "Invalid 'window_start' (expected HH:MM)");
+            }
+            self.download_pool_config.window_start_hhmm = s.to_string();
+            changed = true;
+        }
+        if let Some(s) = args.get("window_end").and_then(|v| v.as_str()).map(str::trim) {
+            if crate::pool::parse_hhmm_minutes(s).is_none() {
+                return IpcResponse::err(2, ErrorCode::InvalidRequest, "Invalid 'window_end' (expected HH:MM)");
+            }
+            self.download_pool_config.window_end_hhmm = s.to_string();
+            changed = true;
+        }
+        if let Some(v) = args.get("max_retries").and_then(|v| v.as_u64()) {
+            self.download_pool_config.max_retries = (v as u8).clamp(1, 20);
+            changed = true;
+        }
+        if let Some(v) = args.get("pool_file") {
+            if v.is_null() {
+                self.download_pool_config.pool_file_override = None;
+                changed = true;
+            } else if let Some(s) = v.as_str().map(str::trim) {
+                self.download_pool_config.pool_file_override = if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_pool_draft_from_config();
+            let paths = self.pool_paths();
+            let _ = crate::pool::ensure_pool_files_exist(&paths);
+            self.persist_state();
+            self.refresh_pool_status_cache();
+        }
+        IpcResponse::ok(serde_json::to_value(&self.download_pool_config).unwrap_or_default())
+    }
+
     fn ipc_ui_open_dialog(&mut self, args: &serde_json::Value) -> IpcResponse {
         let Some(name) = args.get("dialog").and_then(|v| v.as_str()) else {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'dialog'");
@@ -2718,6 +2991,7 @@ impl RustCatchDesktopApp {
             "grabber" => AppAction::OpenGrabber,
             "zip" => AppAction::OpenZipPreview,
             "browser" => AppAction::OpenBrowserIntegration,
+            "pool" | "download_pool" => AppAction::OpenDownloadPool,
             "lan_drop" | "LanDrop" => AppAction::OpenLanDrop,
             "log" => AppAction::OpenTaskLog,
             "about" => AppAction::OpenAbout,
@@ -2726,7 +3000,7 @@ impl RustCatchDesktopApp {
                     2,
                     ErrorCode::InvalidRequest,
                     format!(
-                        "Unknown dialog '{}'; expected add|info|options|scheduler|grabber|zip|browser|lan_drop|log|about",
+                        "Unknown dialog '{}'; expected add|info|options|scheduler|grabber|zip|browser|pool|lan_drop|log|about",
                         name
                     ),
                 );
@@ -3091,13 +3365,23 @@ pub fn run_headless_daemon_with_options(
 
     while !app.pending_shutdown {
         app.drain_worker_events();
+        app.tick_download_pool();
         if app.drain_ipc_requests() {
             break;
         }
         app.sync_fast_ipc_snapshot();
+        let pool_wait = app.next_download_pool_wakeup();
         if app.shutdown_countdown.active {
             let _ = app.tick_shutdown_countdown();
-            let _ = reactor_rx.recv_timeout(Duration::from_secs(1));
+            let wait = pool_wait
+                .map(|d| d.min(Duration::from_secs(1)))
+                .unwrap_or_else(|| Duration::from_secs(1));
+            let _ = reactor_rx.recv_timeout(wait);
+        } else if let Some(wait) = pool_wait {
+            match reactor_rx.recv_timeout(wait) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else if reactor_rx.recv().is_err() {
             break;
         }

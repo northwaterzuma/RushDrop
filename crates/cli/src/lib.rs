@@ -123,6 +123,8 @@ pub enum Commands {
     LanDrop(LanDropCmd),
     /// Manage the default-OFF, secret-protected aria2 JSON-RPC compatibility server
     Aria2(Aria2Cmd),
+    /// Manage the plain-text download buffer pool with spaced scheduling and AI auto-pooling
+    Pool(PoolCmd),
     /// Generate Chrome/Edge Native Messaging host manifest
     RegisterHost(RegisterHostArgs),
 }
@@ -160,6 +162,8 @@ pub enum TaskSubcmd {
         referer: Option<String>,
         #[arg(long)]
         queued: bool,
+        #[arg(long)]
+        pool: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
         #[arg(long)]
@@ -683,6 +687,67 @@ pub enum Aria2Subcmd {
     Disable,
     /// Rotate aria2 RPC secret and hot-reload server
     RotateSecret,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolCmd {
+    #[command(subcommand)]
+    pub action: PoolSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolSubcmd {
+    /// Add one or more URLs (or a text file) into the download buffer pool
+    Add {
+        urls: Vec<String>,
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        referer: Option<String>,
+    },
+    /// Inspect pending URLs, cooldown, schedule config, and failed records
+    List,
+    /// Remove a single URL from the download buffer pool
+    Remove { url: String },
+    /// Clear pending URLs from the download buffer pool
+    Clear {
+        #[arg(long)]
+        include_failed: bool,
+    },
+    /// Configure download buffer pool scheduling, cooldown interval, and AI auto-pool
+    Config {
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        ai_auto_pool: Option<bool>,
+        #[arg(long)]
+        interval_seconds: Option<u64>,
+        #[arg(long)]
+        max_active: Option<u8>,
+        #[arg(long)]
+        window_enabled: Option<bool>,
+        #[arg(long)]
+        window_start: Option<String>,
+        #[arg(long)]
+        window_end: Option<String>,
+        #[arg(long)]
+        max_retries: Option<u8>,
+        #[arg(long)]
+        pool_file: Option<String>,
+    },
+    /// Immediately dispatch pending URL(s) from the buffer pool bypassing cooldown/window
+    Trigger {
+        #[arg(long, default_value_t = 1)]
+        max_count: u8,
+    },
+    /// Re-queue failed URLs back into pending_urls.txt
+    RequeueFailed,
 }
 
 #[derive(Debug, Args)]
@@ -1305,6 +1370,7 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 audio_only,
                 referer,
                 queued,
+                pool,
                 idempotency_key,
                 wait,
                 timeout_sec,
@@ -1324,10 +1390,11 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                         "audio_only": audio_only,
                         "referer": referer,
                         "start_now": !queued,
+                        "to_pool": pool,
                         "idempotency_key": idempotency_key,
                     }),
                 );
-                if code != 0 || !wait {
+                if code != 0 || !wait || *pool {
                     return (code, val);
                 }
                 let Some(task_id) = val.get("task_id").and_then(|v| v.as_str()) else {
@@ -1892,6 +1959,80 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             ),
             Aria2Subcmd::Disable => call("aria2.disable", serde_json::json!({})),
             Aria2Subcmd::RotateSecret => call("aria2.rotate_secret", serde_json::json!({})),
+        },
+        Commands::Pool(p) => match &p.action {
+            PoolSubcmd::Add {
+                urls,
+                text_file,
+                filename,
+                out_dir,
+                category,
+                referer,
+            } => {
+                let mut payload = serde_json::json!({
+                    "urls": urls,
+                    "filename": filename,
+                    "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "category": category,
+                    "referer": referer,
+                    "source": "cli",
+                });
+                if let Some(tf) = text_file {
+                    match std::fs::read_to_string(tf) {
+                        Ok(raw) => {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("text".to_string(), serde_json::json!(raw));
+                            }
+                        }
+                        Err(e) => {
+                            return (
+                                2,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "exit_code": 2,
+                                    "error": { "code": "InvalidRequest", "message": format!("Failed to read text file: {}", e) }
+                                }),
+                            );
+                        }
+                    }
+                }
+                call("pool.add", payload)
+            }
+            PoolSubcmd::List => call("pool.list", serde_json::json!({})),
+            PoolSubcmd::Remove { url } => call("pool.remove", serde_json::json!({ "url": url })),
+            PoolSubcmd::Clear { include_failed } => call(
+                "pool.clear",
+                serde_json::json!({ "include_failed": include_failed }),
+            ),
+            PoolSubcmd::Config {
+                enabled,
+                ai_auto_pool,
+                interval_seconds,
+                max_active,
+                window_enabled,
+                window_start,
+                window_end,
+                max_retries,
+                pool_file,
+            } => call(
+                "pool.config",
+                serde_json::json!({
+                    "enabled": enabled,
+                    "ai_auto_pool": ai_auto_pool,
+                    "interval_seconds": interval_seconds,
+                    "max_active": max_active,
+                    "window_enabled": window_enabled,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "max_retries": max_retries,
+                    "pool_file": pool_file,
+                }),
+            ),
+            PoolSubcmd::Trigger { max_count } => call(
+                "pool.trigger",
+                serde_json::json!({ "max_count": max_count }),
+            ),
+            PoolSubcmd::RequeueFailed => call("pool.requeue_failed", serde_json::json!({})),
         },
         Commands::RegisterHost(_) => unreachable!("handled prior to IPC dispatch"),
     }

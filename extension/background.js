@@ -1460,6 +1460,9 @@ const AUTO_COOKIE_SYNC_DOMAINS = new Set([
 const lastAutoCookieSyncByDomain = new Map(); // rootDomain -> timestamp ms
 
 async function maybeAutoSyncSiteCookies(pageUrl) {
+  if (typeof chrome === "undefined" || !chrome.cookies || !chrome.cookies.getAll) {
+    return;
+  }
   if (!pageUrl || (!pageUrl.startsWith("http://") && !pageUrl.startsWith("https://"))) {
     return;
   }
@@ -1589,7 +1592,7 @@ async function syncSiteCookiesToCore(pageUrl) {
       if (/unsupported op/i.test(rawErr)) {
         return {
           ok: false,
-          error: "检测到旧版宿主不支持同步 Cookies，请先退出旧版 RushDrop、运行 v0.7.5 并重启浏览器后重试"
+          error: "检测到旧版宿主不支持同步 Cookies，请先退出旧版 RushDrop、运行最新版 RushDrop 并重启浏览器后重试"
         };
       }
       return { ok: false, error: rawErr };

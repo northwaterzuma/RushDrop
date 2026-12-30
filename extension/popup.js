@@ -61,7 +61,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           listEl.textContent = "当前标签页暂无嗅探到的流媒体资源";
           return;
         }
-        listEl.innerHTML = "";
+        listEl.textContent = "";
         for (const item of cands) {
           const row = document.createElement("div");
           row.className = "cand-item";
@@ -160,7 +160,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         syncCookiesBtn.disabled = false;
         msgEl.className = "status-err";
         msgEl.textContent =
-          "同步超时（15 秒未响应）：请确认 RushDrop v0.7.5 已启动，并在 chrome://extensions 刷新扩展或重启浏览器后重试";
+          "同步超时（15 秒未响应）：请确认最新版 RushDrop 已启动，并在 chrome://extensions 刷新扩展或重启浏览器后重试";
       }, 15000);
       chrome.runtime.sendMessage(
         { type: "sync_site_cookies", pageUrl: activeTab.url },

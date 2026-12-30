@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "extension"
 DEFAULT_OUT = ROOT / "dist" / "extensions"
 FIREFOX_GECKO_ID = "extension@rushdrop.app"
-FIREFOX_MIN_VER = "128.0"
+FIREFOX_MIN_VER = "140.0"
+FORBIDDEN_JS_PATTERNS = ("innerHTML", "outerHTML", "eval(", "new Function", "document.write")
 
 
 def _make_store_base_manifest(src_manifest: dict) -> dict:
@@ -69,6 +70,9 @@ def build_all(out_root: Path) -> tuple[Path, Path, Path]:
         "gecko": {
             "id": FIREFOX_GECKO_ID,
             "strict_min_version": FIREFOX_MIN_VER,
+            "data_collection_permissions": {
+                "required": ["none"],
+            },
         }
     }
 
@@ -82,25 +86,41 @@ def build_all(out_root: Path) -> tuple[Path, Path, Path]:
     return chromium_zip, firefox_zip, unpacked_dir
 
 
+def _verify_common_zip(zf: zipfile.ZipFile, manifest: dict, label: str) -> None:
+    assert "key" not in manifest, f"{label} must not contain top-level 'key'"
+    assert "cookies" not in manifest.get("permissions", []), f"{label} must not require 'cookies'"
+    assert "cookies" in manifest.get("optional_permissions", []), f"{label} must declare optional 'cookies'"
+    assert str(manifest.get("homepage_url", "")).startswith("https://"), f"{label} must set https homepage_url"
+    names = set(zf.namelist())
+    icons = manifest.get("icons", {})
+    for size in ("16", "32", "48", "128"):
+        icon_rel = icons.get(size)
+        assert icon_rel and icon_rel in names, f"{label} missing icon {size}x{size}: {icon_rel}"
+    for name in sorted(names):
+        if name.endswith(".js"):
+            js_text = zf.read(name).decode("utf-8")
+            for pat in FORBIDDEN_JS_PATTERNS:
+                assert pat not in js_text, f"{label} {name} contains forbidden store-linter pattern: {pat}"
+
+
 def verify_outputs(chromium_zip: Path, firefox_zip: Path, unpacked_dir: Path) -> None:
     with zipfile.ZipFile(chromium_zip, "r") as zf:
         cm = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert "key" not in cm, "Chromium store zip must not contain top-level 'key'"
-        assert "cookies" not in cm.get("permissions", []), "Chromium store zip must not require 'cookies'"
-        assert "cookies" in cm.get("optional_permissions", []), "Chromium store zip must declare optional 'cookies'"
+        _verify_common_zip(zf, cm, "Chromium store zip")
         assert cm.get("background", {}).get("service_worker") == "background.js", "Chromium store zip must keep service_worker"
         assert "browser_specific_settings" not in cm, "Chromium store zip must not inject gecko settings"
 
     with zipfile.ZipFile(firefox_zip, "r") as zf:
         fm = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert "key" not in fm, "Firefox AMO zip must not contain top-level 'key'"
-        assert "cookies" not in fm.get("permissions", []), "Firefox AMO zip must not require 'cookies'"
-        assert "cookies" in fm.get("optional_permissions", []), "Firefox AMO zip must declare optional 'cookies'"
+        _verify_common_zip(zf, fm, "Firefox AMO zip")
         bg = fm.get("background", {})
         assert bg.get("scripts") == ["background.js"] and "service_worker" not in bg, "Firefox AMO zip must use background.scripts"
         gecko = fm.get("browser_specific_settings", {}).get("gecko", {})
         assert gecko.get("id") == FIREFOX_GECKO_ID, f"Unexpected gecko.id: {gecko}"
         assert gecko.get("strict_min_version") == FIREFOX_MIN_VER, f"Unexpected strict_min_version: {gecko}"
+        assert gecko.get("data_collection_permissions") == {"required": ["none"]}, (
+            f"Unexpected data_collection_permissions: {gecko}"
+        )
 
     um = json.loads((unpacked_dir / "manifest.json").read_text(encoding="utf-8"))
     assert "key" in um and len(um["key"]) > 100, "Unpacked fallback must preserve RSA 'key'"
